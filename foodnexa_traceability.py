@@ -176,7 +176,7 @@ def render_traceability() -> None:
     if storage_error:
         st.warning(storage_error + " Une sauvegarde JSON locale est utilisée si possible; sur Streamlit Cloud, appliquer la migration V22 pour une conservation durable.")
 
-    tab_overview, tab_new, tab_detail, tab_search = st.tabs(["Vue d'ensemble", "Enregistrer un lot", "Détail & événements", "Recherche / traçabilité"])
+    tab_overview, tab_new, tab_detail, tab_dossier, tab_search = st.tabs(["Vue d'ensemble", "Enregistrer un lot", "Détail & événements", "Dossier scientifique", "Recherche / traçabilité"])
 
     with tab_overview:
         st.subheader("Registre des lots")
@@ -307,6 +307,85 @@ def render_traceability() -> None:
                     st.rerun()
                 else:
                     st.error(f"Enregistrement impossible : {error}")
+
+    with tab_dossier:
+        st.subheader("Dossier scientifique intégré du lot")
+        st.caption("Vue en lecture seule des évaluations de risque, résultats laboratoire et observations de recherche liés au lot sélectionné.")
+        if not batches:
+            st.info("Aucun lot disponible. Enregistrez d'abord un lot dans le registre de traçabilité.")
+        else:
+            dossier_id = st.selectbox(
+                "Sélectionner un lot pour consulter son dossier",
+                [x["id"] for x in batches],
+                format_func=lambda x: next((f"{b.get('batch_code')} — {b.get('product_name')}" for b in batches if b["id"] == x), x),
+                key="fnx_trace_dossier_id",
+            )
+            dossier = next(x for x in batches if x["id"] == dossier_id)
+            code = str(dossier.get("batch_code", "")).strip()
+            client = _client()
+            risk_rows, lab_rows, research_rows = [], [], []
+            errors = []
+            if client:
+                try:
+                    risk_rows = client.table("risk_assessments").select("id,batch_id,analysis_date,risk_score,risk_level,confidence,data_completeness,analysis_status").eq("batch_id", code).order("analysis_date", desc=True).execute().data or []
+                except Exception as exc:
+                    errors.append(f"Évaluations de risque : {type(exc).__name__}")
+                try:
+                    lab_rows = client.table("foodnexa_lab_results").select("id,batch_id,batch_code,product_name,test_group,test_name,result_type,result_value,unit,qualitative_result,laboratory_name,analysis_date,interpretation_status").eq("batch_id", str(dossier_id)).order("created_at", desc=True).execute().data or []
+                except Exception as exc:
+                    errors.append(f"Résultats laboratoire : {type(exc).__name__}")
+                try:
+                    research_rows = client.table("research_observations").select("observation_id,batch_id,product_name,product_category,sampling_date,analysis_date,expert_risk_label,created_at").eq("traceability_batch_id", str(dossier_id)).order("created_at", desc=True).execute().data or []
+                except Exception as exc:
+                    errors.append(f"Observations de recherche : {type(exc).__name__}")
+            else:
+                st.warning("Connexion Supabase indisponible. Le dossier intégré nécessite une connexion Supabase active.")
+
+            st.markdown(f"#### {code} — {dossier.get('product_name', '')}")
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Analyses de risque", len(risk_rows))
+            m2.metric("Résultats laboratoire", len(lab_rows))
+            m3.metric("Observations recherche liées", len(research_rows))
+            m4.metric("Événements traçabilité", len(dossier.get("events", [])))
+            for err in errors:
+                st.warning(err + " — vérifiez les permissions et la structure de la table concernée.")
+
+            st.markdown("##### Évaluations expérimentales du risque")
+            if risk_rows:
+                risk_view = [{
+                    "Date": r.get("analysis_date"), "Score": r.get("risk_score"),
+                    "Niveau": r.get("risk_level"), "Complétude (%)": r.get("data_completeness"),
+                    "Statut": r.get("analysis_status"), "Confiance": r.get("confidence"),
+                } for r in risk_rows]
+                st.dataframe(pd.DataFrame(risk_view), use_container_width=True, hide_index=True)
+            else:
+                st.info("Aucune évaluation de risque Supabase liée à ce code lot.")
+
+            st.markdown("##### Résultats de laboratoire")
+            if lab_rows:
+                lab_view = [{
+                    "Date": r.get("analysis_date"), "Famille": r.get("test_group"),
+                    "Analyse": r.get("test_name"), "Type": r.get("result_type"),
+                    "Valeur": r.get("result_value") if r.get("result_type") == "Quantitatif" else r.get("qualitative_result"),
+                    "Unité": r.get("unit"), "Laboratoire": r.get("laboratory_name"),
+                    "Interprétation déclarée": r.get("interpretation_status"),
+                } for r in lab_rows]
+                st.dataframe(pd.DataFrame(lab_view), use_container_width=True, hide_index=True)
+            else:
+                st.info("Aucun résultat laboratoire n'est encore rattaché à ce lot.")
+
+            st.markdown("##### Observations du dataset de recherche")
+            if research_rows:
+                st.dataframe(pd.DataFrame([{
+                    "Date prélèvement": r.get("sampling_date"), "Date analyse": r.get("analysis_date"),
+                    "Produit": r.get("product_name"), "Catégorie": r.get("product_category"),
+                    "Étiquette experte": r.get("expert_risk_label"),
+                    "ID observation": r.get("observation_id"),
+                } for r in research_rows]), use_container_width=True, hide_index=True)
+            else:
+                st.info("Aucune observation de recherche n'est encore liée par l'identifiant UUID du lot. Les observations historiques non liées restent conservées dans Research Data.")
+
+            st.caption("Cette vue rassemble les enregistrements liés dans Supabase. Elle ne fusionne pas les résultats, ne calcule pas de conformité et ne transforme pas une donnée absente en résultat négatif.")
 
     with tab_search:
         st.subheader("Recherche et périmètre de traçabilité")
