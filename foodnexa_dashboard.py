@@ -1,17 +1,34 @@
+"""FOODNEXA Enterprise Dashboard — read-only, data-driven Streamlit view.
+
+Compatible with app.py:
+render_dashboard(history_data, research_data, quality_report, pipeline_status)
+No database writes, no CSV/JSON mutations, and no fabricated KPI values.
+"""
+from __future__ import annotations
+
 import html
 import json
 import math
+from typing import Any
+
 import pandas as pd
 import streamlit as st
 
+try:
+    import plotly.express as px
+    import plotly.graph_objects as go
+    PLOTLY_AVAILABLE = True
+except Exception:  # optional fallback
+    PLOTLY_AVAILABLE = False
 
-# ============================================================
-# FOODNEXA - WHITE ENTERPRISE DASHBOARD
-# Compatible with app.py render_dashboard(...) call signature.
-# Keeps source data read-only.
-# ============================================================
+GREEN = "#168044"
+DARK = "#105638"
+INK = "#16372a"
+MUTED = "#718078"
+LINE = "#e4ece6"
 
-def _df(value):
+
+def _frame(value: Any) -> pd.DataFrame:
     if value is None:
         return pd.DataFrame()
     if isinstance(value, pd.DataFrame):
@@ -22,526 +39,316 @@ def _df(value):
         return pd.DataFrame()
 
 
-def _missing(value):
-    if value is None:
-        return True
-    if isinstance(value, str):
-        return value.strip().casefold() in {"", "nan", "none", "null", "n/a"}
-    if isinstance(value, (dict, list, tuple, set)):
-        return len(value) == 0
-    try:
-        result = pd.isna(value)
-        if getattr(result, "ndim", 0) == 0:
-            return bool(result)
-    except (TypeError, ValueError):
-        pass
-    return False
-
-
-def _text(value):
-    if _missing(value):
-        return ""
-    if isinstance(value, (dict, list, tuple)):
-        return json.dumps(value, ensure_ascii=False, default=str, sort_keys=True)
-    return str(value).strip()
-
-
-def _column(df, names):
+def _col(df: pd.DataFrame, names: list[str]):
     if df.empty:
         return None
     lookup = {str(c).strip().casefold(): c for c in df.columns}
-    for name in names:
-        if name.casefold() in lookup:
-            return lookup[name.casefold()]
-    return None
+    return next((lookup[n.casefold()] for n in names if n.casefold() in lookup), None)
 
 
-def _number_series(df, names):
-    col = _column(df, names)
-    if col is None:
-        return pd.Series(dtype="float64")
-    return pd.to_numeric(df[col], errors="coerce").dropna()
+def _empty(v: Any) -> bool:
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return v.strip().casefold() in {"", "nan", "none", "null", "n/a", "na"}
+    try:
+        x = pd.isna(v)
+        return bool(x) if getattr(x, "ndim", 0) == 0 else False
+    except Exception:
+        return False
 
 
-def _unique_count(df, names):
-    col = _column(df, names)
-    if col is None:
-        return 0
-    values = df[col].map(_text)
-    values = values[values != ""]
-    return int(values.nunique())
+def _safe(v: Any, default: str = "—") -> str:
+    if _empty(v):
+        return default
+    if isinstance(v, (dict, list, tuple)):
+        return json.dumps(v, ensure_ascii=False, default=str)
+    return str(v).strip()
 
 
-def _risk_label(value):
-    raw = _text(value).casefold()
-    mapping = {
-        "faible": "Faible", "low": "Faible",
-        "modéré": "Modéré", "modere": "Modéré",
-        "moderate": "Modéré", "medium": "Modéré",
-        "élevé": "Élevé", "eleve": "Élevé", "high": "Élevé",
-    }
-    return mapping.get(raw)
+def _risk(v: Any) -> str:
+    s = _safe(v, "").casefold()
+    if s in {"faible", "low"}: return "Faible"
+    if s in {"modéré", "modere", "moderate", "medium"}: return "Modéré"
+    if s in {"élevé", "eleve", "high"}: return "Élevé"
+    return "Non renseigné" if not s else "Autre"
 
 
-def _safe_duplicates(df):
-    if df.empty:
-        return 0
-    seen, duplicates = set(), 0
-    for row in df.itertuples(index=False, name=None):
-        try:
-            normalized = tuple(
-                json.dumps(v, ensure_ascii=False, sort_keys=True, default=str)
-                if isinstance(v, (dict, list, tuple))
-                else (None if _missing(v) else str(v))
-                for v in row
-            )
-            if normalized in seen:
-                duplicates += 1
-            else:
-                seen.add(normalized)
-        except Exception:
-            continue
-    return duplicates
-
-
-def _quality_score(report):
+def _score(report: Any):
     if not isinstance(report, dict):
         return None
     for key in ("quality_score", "overall_score", "score", "quality_percentage"):
         try:
-            value = float(report.get(key))
-            if math.isfinite(value):
-                return value
+            v = float(report.get(key))
+            if math.isfinite(v): return max(0.0, min(100.0, v))
         except (TypeError, ValueError):
             pass
     return None
 
 
-def _engine_issues(report):
-    if not isinstance(report, dict):
-        return []
-    raw = report.get("issues", [])
-    if not isinstance(raw, list):
-        return []
-    output = []
-    for item in raw[:40]:
-        if isinstance(item, dict):
-            output.append({
-                "Ligne": item.get("Ligne", item.get("row", "—")),
-                "Champ": item.get("Champ", item.get("field", "—")),
-                "Anomalie": item.get(
-                    "Problème",
-                    item.get("issue", item.get("message", item.get("type", "À vérifier")))
-                ),
-                "Niveau": item.get(
-                    "Niveau",
-                    item.get("priority", item.get("severity", "À vérifier"))
-                ),
-            })
-        else:
-            output.append({"Ligne": "—", "Champ": "—", "Anomalie": str(item), "Niveau": "À vérifier"})
-    return output
+def _duplicates(df: pd.DataFrame) -> int:
+    seen, count = set(), 0
+    for row in df.itertuples(index=False, name=None):
+        vals = []
+        for v in row:
+            if isinstance(v, (dict, list, tuple)):
+                vals.append(json.dumps(v, ensure_ascii=False, sort_keys=True, default=str))
+            else:
+                vals.append(None if _empty(v) else str(v))
+        key = tuple(vals)
+        if key in seen: count += 1
+        else: seen.add(key)
+    return count
 
 
-def _card(label, value, detail="", accent="blue", icon=""):
-    palette = {
-        "blue": "#0B6F91",
-        "green": "#15966F",
-        "red": "#D94B4B",
-        "amber": "#D99121",
-        "navy": "#173B5E",
-    }
-    color = palette.get(accent, palette["blue"])
-    st.markdown(
-        f"""
-        <div class="fnx-kpi" style="border-top:4px solid {color}">
-          <div class="fnx-kpi-label">{html.escape(str(icon))} {html.escape(str(label))}</div>
-          <div class="fnx-kpi-value">{html.escape(str(value))}</div>
-          <div class="fnx-kpi-detail">{html.escape(str(detail))}</div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+def _css():
+    st.markdown("""
+    <style>
+    :root{--fx-green:#168044;--fx-dark:#105638;--fx-ink:#16372a;--fx-muted:#718078;--fx-line:#e4ece6;--fx-bg:#f5f8f6}
+    [data-testid="stAppViewContainer"],[data-testid="stMain"]{background:var(--fx-bg)!important}
+    .block-container{max-width:1600px!important;padding:1.15rem 1.5rem 2rem!important}
+    h1{font-size:1.75rem!important;font-weight:850!important;letter-spacing:-.04em;color:#153b2b!important;margin-bottom:0!important}
+    h2{font-size:1.08rem!important;color:#174b32!important}
+    h3{font-size:.95rem!important;color:#174b32!important}
+    .fx-head{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:4px}
+    .fx-sub{font-size:.82rem;color:#6c7c72;margin:.15rem 0 1rem}
+    .fx-pill{display:inline-block;border-radius:30px;padding:6px 11px;background:#e6f5eb;color:#14733c;font-size:.72rem;font-weight:800;border:1px solid #cce8d4}
+    .fx-kpi{height:112px;background:white;border:1px solid var(--fx-line);border-radius:13px;padding:14px 15px;box-shadow:0 3px 12px #163b2410;position:relative;overflow:hidden}
+    .fx-kpi:after{content:'';position:absolute;bottom:0;left:0;width:100%;height:4px;background:var(--tone,#168044);opacity:.65}
+    .fx-kpi-label{font-size:.70rem;font-weight:750;color:#6b7c72;line-height:1.3}
+    .fx-kpi-value{font-size:1.75rem;line-height:1.2;font-weight:850;color:#153e2b;margin-top:7px;white-space:nowrap}
+    .fx-kpi-note{font-size:.67rem;color:#849087;margin-top:5px}
+    .fx-panel{background:white;border:1px solid var(--fx-line);border-radius:14px;box-shadow:0 3px 13px #163b240b;overflow:hidden;margin-bottom:13px}
+    .fx-panel-head{background:linear-gradient(90deg,#105638,#177b49);color:white;padding:10px 14px;font-size:.88rem;font-weight:800;display:flex;align-items:center;gap:8px}
+    .fx-panel-body{padding:12px 14px 13px}
+    .fx-muted{font-size:.72rem;color:#75837a;line-height:1.45}
+    .fx-activity{display:flex;gap:10px;padding:9px 0;border-bottom:1px solid #edf1ee;align-items:flex-start}
+    .fx-activity:last-child{border-bottom:0}
+    .fx-dot{width:26px;height:26px;flex:0 0 26px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:#e6f5eb;color:#168044;font-weight:900;font-size:.8rem}
+    .fx-activity-title{font-size:.78rem;font-weight:800;color:#1c3d2d}
+    .fx-activity-meta{font-size:.68rem;color:#78867e;margin-top:2px}
+    .fx-status-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:9px 0;border-bottom:1px solid #edf1ee;font-size:.76rem;color:#284535}
+    .fx-status-row:last-child{border-bottom:0}
+    .fx-status-ok{border-radius:30px;padding:4px 9px;background:#e7f5eb;color:#16743d;font-size:.68rem;font-weight:800;white-space:nowrap}
+    .fx-status-na{border-radius:30px;padding:4px 9px;background:#f0f2f0;color:#68756d;font-size:.68rem;font-weight:750;white-space:nowrap}
+    .fx-commit{font-size:.76rem;color:#284535;line-height:1.9}
+    div[data-testid="stDataFrame"]{border:1px solid #e4ece6;border-radius:10px;overflow:hidden}
+    div[data-testid="stDataFrame"] *{font-size:.76rem}
+    [data-testid="stMetric"]{background:white;border:1px solid var(--fx-line);border-radius:10px;padding:8px 11px}
+    hr{border-color:#e4ece6!important}
+    @media(max-width:900px){.block-container{padding:.8rem .8rem 1.5rem!important}.fx-kpi{height:100px}.fx-kpi-value{font-size:1.45rem}}
+    </style>
+    """, unsafe_allow_html=True)
 
 
-def _install_dashboard_style():
-    st.markdown(
-        """
-        <style>
-        :root {
-          --fnx-navy:#124B27; --fnx-blue:#1D6536; --fnx-teal:#258A4A;
-          --fnx-green:#2F8F46; --fnx-ink:#17251B; --fnx-muted:#66756A;
-          --fnx-border:#DDE8DE; --fnx-bg:#F5F7F5;
-        }
-        [data-testid="stAppViewContainer"], [data-testid="stMain"],
-        [data-testid="stMainBlockContainer"], .main, .block-container {
-          background:#F5F7F5 !important;
-        }
-        /* Use the full available desktop canvas instead of a narrow centered column. */
-        .block-container {
-          width:100% !important; max-width:none !important;
-          padding:1.35rem 2rem 2rem !important;
-        }
-        [data-testid="stMainBlockContainer"] {
-          width:100% !important; max-width:none !important;
-        }
-        [data-testid="stSidebar"] {
-          min-width:250px !important; max-width:250px !important;
-        }
-        [data-testid="stSidebar"] {
-          background:#124B27 !important;
-          border-right:1px solid #DDE8DE !important;
-        }
-        [data-testid="stSidebar"] * {color:#FFFFFF !important;}
-        [data-testid="stSidebar"] [data-testid="stRadio"] label {
-          background:rgba(255,255,255,.07); border-radius:8px;
-          padding:7px 10px; margin:2px 0;
-        }
-        [data-testid="stSidebar"] [data-testid="stRadio"] label:hover {
-          background:rgba(255,255,255,.16);
-        }
-        [data-testid="stAppViewContainer"] .main p,
-        [data-testid="stAppViewContainer"] .main li,
-        [data-testid="stAppViewContainer"] .main label,
-        [data-testid="stAppViewContainer"] .main span {
-          color:var(--fnx-ink);
-        }
-        [data-testid="stAppViewContainer"] .main h1 {
-          color:#14532D !important; font-size:2.05rem !important;
-          font-weight:850 !important; letter-spacing:-1.1px !important;
-          margin-bottom:.15rem !important;
-        }
-        [data-testid="stAppViewContainer"] .main h2 {
-          color:#174B2A !important; font-size:1.02rem !important;
-          font-weight:800 !important;
-        }
-        [data-testid="stAppViewContainer"] .main h3 {
-          color:#236B3A !important; font-size:0.88rem !important;
-          font-weight:750 !important;
-        }
-        [data-testid="stAppViewContainer"] .main [data-testid="stCaptionContainer"] p {
-          color:#526357 !important;
-        }
-        .fnx-kpi {
-          background:#FFFFFF; border:1px solid var(--fnx-border);
-          border-radius:12px; padding:13px 15px; min-height:96px;
-          box-shadow:0 4px 14px rgba(20,65,35,.07); margin-bottom:12px;
-        }
-        .fnx-kpi-label {font-size:.70rem; color:#536357; font-weight:700;}
-        .fnx-kpi-value {font-size:1.42rem; line-height:1.25; color:#14532D; font-weight:850;}
-        .fnx-kpi-detail {font-size:.66rem; color:#718075; margin-top:3px;}
-        .fnx-section {
-          background:#FFFFFF; border:1px solid var(--fnx-border);
-          border-radius:12px; padding:12px 14px; margin:6px 0 11px;
-          box-shadow:0 2px 10px rgba(20,65,35,.045);
-        }
-        .fnx-section-title {font-size:.94rem; color:#174B2A; font-weight:800; margin-bottom:8px;}
-        div[data-testid="stDataFrame"] {
-          background:#FFFFFF !important; border:1px solid var(--fnx-border) !important;
-          border-radius:10px !important; overflow:hidden !important;
-        }
-        div[data-testid="stDataFrame"] * {color:#203648 !important;}
-        [data-testid="stVegaLiteChart"], [data-testid="stArrowVegaLiteChart"],
-        [data-testid="stPyplotChart"] {background:#FFFFFF !important;}
-        div[data-testid="stMetric"] {
-          background:#FFFFFF !important; border:1px solid var(--fnx-border) !important;
-          border-left:4px solid #2F8F46 !important; border-radius:12px !important;
-          box-shadow:0 2px 9px rgba(20,65,35,.06) !important;
-        }
-        div[data-testid="stMetric"] * {color:var(--fnx-navy) !important;}
-
-        .fnx-status-chip {
-          display:inline-block; text-align:center; margin-top:12px;
-          padding:8px 12px; border-radius:20px; background:#E8F3E8;
-          color:#14532D; font-size:.72rem; font-weight:800;
-          border:1px solid #C9E2CC;
-        }
-        [data-testid="stTabs"] [data-baseweb="tab-list"] {
-          gap:8px; border-bottom:1px solid #D6E5D8;
-        }
-        [data-testid="stTabs"] button[role="tab"] {
-          background:#FFFFFF; border:1px solid #D6E5D8;
-          border-radius:9px 9px 0 0; padding:8px 16px;
-          color:#174B2A; font-weight:750;
-        }
-        [data-testid="stTabs"] button[aria-selected="true"] {
-          background:#E8F3E8; color:#14532D;
-          border-bottom:3px solid #238442;
-        }
-        .fnx-kpi {padding:12px 14px; min-height:88px;}
-        .fnx-kpi-value {font-size:1.7rem;}
-                .fnx-dashboard-gap {height:8px;}
-        .fnx-section-title {
-          color:#174B2A; font-size:.94rem; font-weight:800;
-          margin:5px 0 7px; padding-bottom:5px;
-          border-bottom:1px solid #DDE8DE;
-        }
-        [data-testid="stDataFrame"] {font-size:.78rem !important;}
-        .fnx-pill {
-          display:inline-block; padding:4px 9px; border-radius:30px;
-          background:#EAF5E9; color:#1B6633; font-size:.72rem; font-weight:750;
-        }
-        hr {border-color:#E1E9E1 !important; margin:.75rem 0 !important;}
-        div[data-testid="stDataFrame"] {box-shadow:0 2px 9px rgba(20,65,35,.045);}
-        @media (max-width: 900px) {
-          .block-container {padding-left:1rem !important; padding-right:1rem !important;}
-          [data-testid="stSidebar"] {min-width:0 !important; max-width:none !important;}
-          [data-testid="stAppViewContainer"] .main h1 {font-size:1.9rem !important;}
-        }
-        </style>
-        """,
-        unsafe_allow_html=True,
-    )
+def _kpi(label: str, value: str, note: str, tone: str):
+    st.markdown(f'<div class="fx-kpi" style="--tone:{tone}"><div class="fx-kpi-label">{html.escape(label)}</div><div class="fx-kpi-value">{html.escape(value)}</div><div class="fx-kpi-note">{html.escape(note)}</div></div>', unsafe_allow_html=True)
 
 
-def _render_activity(history, research):
-    records = []
-    if not history.empty:
-        for _, row in history.tail(12).iterrows():
-            records.append({
-                "Date": _text(row.get("analysis_date", "")),
-                "Type": "Évaluation du risque",
-                "Lot": _text(row.get("batch_id", "")),
-                "Produit": _text(row.get("product_name", "")),
-                "Résultat": f'{_text(row.get("risk_level", ""))} — {_text(row.get("risk_score", ""))}',
-            })
-    if not research.empty:
-        for _, row in research.tail(12).iterrows():
-            records.append({
-                "Date": _text(row.get("analysis_date", row.get("created_at", ""))),
-                "Type": "Observation de recherche",
-                "Lot": _text(row.get("batch_id", "")),
-                "Produit": _text(row.get("product_name", "")),
-                "Résultat": "Observation enregistrée",
-            })
-    if not records:
+def _panel(title: str, icon: str = ""):
+    st.markdown(f'<div class="fx-panel"><div class="fx-panel-head">{icon} {html.escape(title)}</div><div class="fx-panel-body">', unsafe_allow_html=True)
+
+
+def _end_panel():
+    st.markdown('</div></div>', unsafe_allow_html=True)
+
+
+def _plot_config():
+    return {"displayModeBar": False, "responsive": True}
+
+
+def _risk_donut(labels: pd.Series):
+    counts = labels.value_counts().reindex(["Faible", "Modéré", "Élevé", "Autre", "Non renseigné"]).dropna()
+    counts = counts[counts > 0]
+    if counts.empty:
+        st.info("Les niveaux de risque apparaîtront après les évaluations complètes.")
+        return
+    if PLOTLY_AVAILABLE:
+        colors = {"Faible":"#24a451", "Modéré":"#f5a623", "Élevé":"#e53935", "Autre":"#8c9b91", "Non renseigné":"#c8d2cb"}
+        fig = go.Figure(go.Pie(labels=counts.index, values=counts.values, hole=.68, sort=False,
+            marker={"colors":[colors[x] for x in counts.index],"line":{"color":"white","width":3}},
+            textinfo="percent", textfont={"size":11,"color":"#203a2c"},
+            hovertemplate="%{label}: %{value} (%{percent})<extra></extra>"))
+        fig.update_layout(height=245, margin=dict(l=2,r=2,t=5,b=5), showlegend=True,
+            legend=dict(orientation="h",y=-.08,x=.5,xanchor="center",font=dict(size=10)),
+            paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig,use_container_width=True,config=_plot_config())
+    else:
+        st.bar_chart(counts)
+
+
+def _risk_trend(history: pd.DataFrame):
+    date_col = _col(history,["analysis_date","created_at","date"])
+    score_col = _col(history,["risk_score"])
+    if date_col is None or score_col is None:
+        st.info("L’évolution sera disponible lorsque les dates et scores de risque seront renseignés.")
+        return
+    data = pd.DataFrame({"Date":pd.to_datetime(history[date_col],errors="coerce",utc=True),"Score":pd.to_numeric(history[score_col],errors="coerce")}).dropna()
+    if data.empty:
+        st.info("Aucun score complet disponible pour la période.")
+        return
+    data["Jour"] = data["Date"].dt.strftime("%d/%m")
+    daily = data.groupby("Jour",sort=False)["Score"].mean().reset_index().tail(14)
+    if PLOTLY_AVAILABLE:
+        fig=go.Figure()
+        fig.add_trace(go.Scatter(x=daily["Jour"],y=daily["Score"],mode="lines+markers",line=dict(color=GREEN,width=3),marker=dict(size=7,color=GREEN),fill="tozeroy",fillcolor="rgba(35,160,80,.12)",hovertemplate="%{x}<br>Score moyen: %{y:.1f}<extra></extra>"))
+        fig.add_hline(y=70,line_dash="dash",line_color="#df5555",annotation_text="Seuil 70",annotation_position="top left")
+        fig.update_layout(height=245,margin=dict(l=8,r=8,t=12,b=8),yaxis=dict(range=[0,100],title="",gridcolor="#edf1ed"),xaxis=dict(title="",showgrid=False),paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)",font=dict(color=INK,size=10))
+        st.plotly_chart(fig,use_container_width=True,config=_plot_config())
+    else:
+        st.line_chart(daily.set_index("Jour"))
+
+
+def _quality_bars(report: Any):
+    dims = report.get("dimensions",{}) if isinstance(report,dict) else {}
+    vals=[]
+    if isinstance(dims,dict):
+        for name,item in dims.items():
+            if isinstance(item,dict):
+                val=item.get("score",item.get("percent",item.get("percentage")))
+            else: val=item
+            try:
+                num=float(val)
+                if math.isfinite(num): vals.append((str(name).replace("_"," ").title(),max(0,min(100,num))))
+            except (TypeError,ValueError): pass
+    if not vals:
+        st.info("Les indicateurs détaillés de qualité seront affichés dès qu’ils seront fournis par le rapport.")
+        return
+    qdf=pd.DataFrame(vals,columns=["Dimension","Score"])
+    if PLOTLY_AVAILABLE:
+        fig=px.bar(qdf,x="Dimension",y="Score",text=qdf["Score"].map(lambda x:f"{x:.0f}%"),color="Dimension",color_discrete_sequence=["#18a66a","#2998e8","#f5a623","#8b63d9","#df6868"])
+        fig.update_traces(textposition="outside",cliponaxis=False,showlegend=False)
+        fig.update_layout(height=225,margin=dict(l=5,r=5,t=18,b=8),yaxis=dict(range=[0,110],title="",gridcolor="#edf1ed"),xaxis=dict(title="",tickfont=dict(size=9)),showlegend=False,paper_bgcolor="rgba(0,0,0,0)",plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig,use_container_width=True,config=_plot_config())
+    else: st.bar_chart(qdf.set_index("Dimension"))
+
+
+def _activity(history: pd.DataFrame,research: pd.DataFrame):
+    rows=[]
+    for _,r in history.iterrows():
+        rows.append((r.get("analysis_date",r.get("created_at")),"Évaluation de risque",r.get("batch_id",r.get("sample_id")),r.get("product_name"),_risk(r.get("risk_level"))))
+    for _,r in research.iterrows():
+        rows.append((r.get("analysis_date",r.get("created_at")),"Observation scientifique",r.get("batch_id",r.get("observation_id")),r.get("product_name"),"Enregistrée"))
+    rows=[x for x in rows if not _empty(x[0]) or not _empty(x[2])]
+    if not rows:
         st.info("Aucune activité enregistrée pour le moment.")
         return
-    frame = pd.DataFrame(records)
-    frame["_date"] = pd.to_datetime(frame["Date"], errors="coerce", utc=True)
-    frame = frame.sort_values("_date", ascending=False, na_position="last").drop(columns="_date")
-    st.dataframe(frame.head(10), use_container_width=True, hide_index=True)
+    rows.sort(key=lambda x:pd.to_datetime(x[0],errors="coerce",utc=True) if not _empty(x[0]) else pd.Timestamp.min.tz_localize("UTC"),reverse=True)
+    for date,kind,batch,product,result in rows[:5]:
+        dt=pd.to_datetime(date,errors="coerce",utc=True)
+        date_txt=dt.strftime("%d/%m/%Y · %H:%M") if not pd.isna(dt) else _safe(date)
+        st.markdown(f'<div class="fx-activity"><div class="fx-dot">✓</div><div><div class="fx-activity-title">{html.escape(kind)} · {html.escape(_safe(batch))}</div><div class="fx-activity-meta">{html.escape(_safe(product))} · {html.escape(result)} · {html.escape(date_txt)}</div></div></div>',unsafe_allow_html=True)
 
 
-
-def _render_donut(labels, values):
-    """Render the reference-style green/red doughnut chart."""
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        st.bar_chart(pd.DataFrame({"Value": values}, index=labels), color="#238442")
+def _system_status(status: Any):
+    if not isinstance(status,dict) or not status:
+        st.markdown('<div class="fx-status-row"><span>État des composants</span><span class="fx-status-na">Non confirmé</span></div>',unsafe_allow_html=True)
         return
-
-    total = sum(values)
-    if total <= 0:
-        st.info("Aucune donnée de conformité disponible.")
-        return
-
-    fig, ax = plt.subplots(figsize=(4.2, 2.8), dpi=130)
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    colors = ["#14532D", "#B91C1C", "#D9E8D9"]
-    actual_labels = [label for label, value in zip(labels, values) if value > 0]
-    actual_values = [value for value in values if value > 0]
-    actual_colors = [color for color, value in zip(colors, values) if value > 0]
-    ax.pie(
-        actual_values,
-        colors=actual_colors,
-        startangle=90,
-        counterclock=False,
-        wedgeprops={"width": 0.30, "edgecolor": "white", "linewidth": 2},
-    )
-    ax.text(0, 0, f"{(values[0] / total) * 100:.0f}%",
-            ha="center", va="center", fontsize=17, fontweight="bold",
-            color="#173B24")
-    ax.legend(
-        [f"{label} ({value})" for label, value in zip(actual_labels, actual_values)],
-        loc="lower center", bbox_to_anchor=(0.5, -0.16),
-        ncol=max(1, min(2, len(actual_labels))), frameon=False,
-        fontsize=8, labelcolor="#26352A",
-    )
-    ax.set_aspect("equal")
-    fig.tight_layout(pad=0.6)
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+    for name,value in status.items():
+        if value is True: badge='<span class="fx-status-ok">● Disponible</span>'
+        elif value is False: badge='<span class="fx-status-na">● Indisponible</span>'
+        else: badge='<span class="fx-status-na">● Non confirmé</span>'
+        st.markdown(f'<div class="fx-status-row"><span>{html.escape(str(name))}</span>{badge}</div>',unsafe_allow_html=True)
 
 
-def _render_category_bars(series):
-    """Render compact green horizontal category bars."""
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        st.bar_chart(series.sort_values(ascending=True).tail(7), color="#238442")
-        return
+def render_dashboard(history_data=None,research_data=None,quality_report=None,pipeline_status=None):
+    """Render the FOODNEXA Enterprise Dashboard; all displayed values come from inputs."""
+    _css()
+    history_all=_frame(history_data)
+    research=_frame(research_data)
+    risk_col=_col(history_all,["risk_level"])
+    score_col=_col(history_all,["risk_score"])
+    if risk_col: history_all["_risk_label"]=history_all[risk_col].map(_risk)
+    else: history_all["_risk_label"]="Non renseigné"
+    labels=history_all["_risk_label"]
+    high=int((labels=="Élevé").sum()); low=int((labels=="Faible").sum()); moderate=int((labels=="Modéré").sum())
+    scores=pd.to_numeric(history_all[score_col],errors="coerce").dropna() if score_col else pd.Series(dtype=float)
+    avg=f"{scores.mean():.1f}/100" if len(scores) else "N/D"
+    qscore=_score(quality_report)
+    qtext=f"{qscore:.1f}%" if qscore is not None else "N/D"
+    lot_col=_col(history_all,["batch_id","sample_id"])
+    lots=history_all[lot_col].dropna().astype(str).nunique() if lot_col else len(history_all)
+    duplicate_count=_duplicates(research)
 
-    series = series.sort_values(ascending=True).tail(7)
-    if series.empty:
-        return
-    fig, ax = plt.subplots(figsize=(6.0, 2.8), dpi=130)
-    fig.patch.set_facecolor("white")
-    ax.set_facecolor("white")
-    colors = ["#9BCB8D", "#79B96C", "#5DA957", "#3D9146", "#176B35", "#14532D", "#0F4528"]
-    bars = ax.barh(series.index.astype(str), series.values, color=colors[-len(series):], height=0.62)
-    ax.spines[["top", "right", "left"]].set_visible(False)
-    ax.spines["bottom"].set_color("#DDE8DE")
-    ax.tick_params(axis="y", labelsize=8, length=0, colors="#26352A")
-    ax.tick_params(axis="x", labelsize=7, colors="#657468")
-    ax.grid(axis="x", color="#E8EEE8", linewidth=0.7)
-    ax.set_axisbelow(True)
-    ax.bar_label(bars, padding=3, fontsize=8, color="#26352A")
-    fig.tight_layout(pad=0.8)
-    st.pyplot(fig, use_container_width=True)
-    plt.close(fig)
+    st.markdown('<div class="fx-head"><div><div class="fx-sub" style="margin:0 0 3px;font-weight:800;letter-spacing:.12em;color:#36845a">FOOD SAFETY · RISK INTELLIGENCE</div><h1>FOODNEXA Dashboard</h1><div class="fx-sub">Plateforme intelligente d’analyse et d’évaluation des risques alimentaires</div></div><div class="fx-pill">● Prototype expérimental</div></div>',unsafe_allow_html=True)
 
+    # Read-only search and filter controls
+    f1,f2=st.columns([1,2],gap="small")
+    with f1:
+        opts=["Tous les niveaux"]+[x for x in ["Faible","Modéré","Élevé","Non renseigné","Autre"] if x in set(labels)]
+        selected=st.selectbox("Niveau de risque",opts,key="fnx_ent_risk_filter")
+    with f2:
+        search=st.text_input("Rechercher un lot ou un produit",placeholder="Ex. LOT-001, lait pasteurisé…",key="fnx_ent_search").strip().casefold()
+    history=history_all.copy()
+    if selected!="Tous les niveaux": history=history[history["_risk_label"]==selected]
+    if search:
+        mask=history.astype(str).agg(" ".join,axis=1).str.casefold().str.contains(search,regex=False,na=False)
+        history=history[mask]
 
+    k=st.columns(5,gap="small")
+    with k[0]: _kpi("Lots analysés",str(lots),"Identifiants distincts",GREEN)
+    with k[1]: _kpi("Risque moyen",avg,"Moyenne des scores renseignés","#2787c7")
+    with k[2]: _kpi("Complétude des données",qtext,"Score global du rapport qualité","#e89a25")
+    with k[3]: _kpi("Observations scientifiques",str(len(research)),"Research Dataset","#8a58c7")
+    with k[4]: _kpi("Doublons exacts",str(duplicate_count),"Dans les observations chargées",GREEN)
 
-def render_dashboard(history_data=None, research_data=None, quality_report=None, pipeline_status=None):
-    """FOODNEXA dashboard arranged like the user's reference image."""
-    _install_dashboard_style()
+    st.markdown('<div style="height:9px"></div>',unsafe_allow_html=True)
+    c1,c2,c3=st.columns([1.48,1.0,1.08],gap="small")
+    with c1:
+        _panel("Évolution du risque","↗")
+        _risk_trend(history_all)
+        _end_panel()
+    with c2:
+        _panel("Répartition des risques","◔")
+        _risk_donut(labels)
+        st.markdown(f'<div class="fx-muted">Faible : <b>{low}</b> · Modéré : <b>{moderate}</b> · Élevé : <b>{high}</b></div>',unsafe_allow_html=True)
+        _end_panel()
+    with c3:
+        _panel("Activité récente","☷")
+        _activity(history_all,research)
+        _end_panel()
 
-    history = _df(history_data)
-    research = _df(research_data)
+    d1,d2,d3=st.columns([1.15,1.12,1.0],gap="small")
+    with d1:
+        _panel("Qualité des données","▥")
+        _quality_bars(quality_report)
+        _end_panel()
+    with d2:
+        _panel("Statut du système","▤")
+        _system_status(pipeline_status)
+        _end_panel()
+    with d3:
+        _panel("Engagements FOODNEXA","✦")
+        st.markdown('<div class="fx-commit">✓ Sécurité alimentaire<br>✓ Innovation scientifique<br>✓ Qualité et traçabilité des données<br>✓ Agroalimentaire durable<br><br><b style="color:#168044">Pour une alimentation sûre et durable au Maroc.</b></div>',unsafe_allow_html=True)
+        _end_panel()
 
-    risk_col = _column(history, ["risk_level"])
-    risk_score_col = _column(history, ["risk_score"])
-    levels = history[risk_col].map(_risk_label) if risk_col else pd.Series(dtype="object")
+    _panel("Historique des évaluations","▤")
+    if history.empty:
+        st.info("Aucun résultat ne correspond aux filtres sélectionnés.")
+    else:
+        date_col=_col(history,["analysis_date","created_at"])
+        batch_col=_col(history,["batch_id","sample_id"])
+        product_col=_col(history,["product_name"])
+        show=pd.DataFrame({
+            "Date":history[date_col].map(_safe) if date_col else "—",
+            "Identifiant du lot":history[batch_col].map(_safe) if batch_col else "—",
+            "Produit":history[product_col].map(_safe) if product_col else "—",
+            "Niveau de risque":history["_risk_label"],
+            "Score":pd.to_numeric(history[score_col],errors="coerce") if score_col else "—",
+        })
+        st.dataframe(show.head(12),use_container_width=True,hide_index=True,height=250)
+        st.caption(f"{len(history)} résultat(s) · affichage en lecture seule · les données sources ne sont pas modifiées")
+    _end_panel()
 
-    low = int((levels == "Faible").sum())
-    moderate = int((levels == "Modéré").sum())
-    high = int((levels == "Élevé").sum())
-
-    score = _quality_score(quality_report)
-    score_text = f"{score:.1f}%" if score is not None else "N/D"
-    scores = _number_series(history, ["risk_score"])
-    average = f"{scores.mean():.1f}/100" if not scores.empty else "N/D"
-
-    # Dashboard title
-    st.title("Dashboard")
-    st.caption("Monitoring agro-food quality, food safety risks and research data")
-
-    # Four KPI cards on one line
-    kpis = st.columns(4, gap="medium")
-    with kpis[0]:
-        _card("Total Analyses", len(history), "Risk assessments", "green", "✓")
-    with kpis[1]:
-        _card("Research Observations", len(research), "Scientific records", "green", "▤")
-    with kpis[2]:
-        _card("High Risk", high, "Requires attention", "red", "!")
-    with kpis[3]:
-        _card("Data Quality", score_text, "Dataset quality score", "navy", "◉")
-
-    st.markdown('<div class="fnx-dashboard-gap"></div>', unsafe_allow_html=True)
-
-    # Main dashboard: left analytics, right activity/history
-    left, right = st.columns([0.88, 1.62], gap="medium")
-
-    with left:
-        st.markdown('<div class="fnx-section-title">Conformity Rate</div>', unsafe_allow_html=True)
-        if not history.empty and risk_col:
-            # Low risk is separated from moderate/high risk.
-            # This is a risk indicator, not a regulatory conformity decision.
-            _render_donut(
-                ["Low Risk", "Moderate / High Risk"],
-                [low, moderate + high],
-            )
-        else:
-            st.info("Aucune évaluation disponible.")
-
-        st.markdown('<div class="fnx-section-title">Analyses by Product Category</div>', unsafe_allow_html=True)
-        category_col = _column(research, ["product_category", "product_name"])
-        if category_col and not research.empty:
-            categories = (
-                research[category_col].map(_text)
-                .replace("", pd.NA).dropna().value_counts()
-            )
-            if not categories.empty:
-                _render_category_bars(categories)
+    with st.expander("Détails du contrôle qualité et anomalies",expanded=False):
+        if isinstance(quality_report,dict):
+            st.write({k:v for k,v in quality_report.items() if k not in {"issues"}})
+            issues=quality_report.get("issues",[])
+            if isinstance(issues,list) and issues:
+                st.dataframe(pd.DataFrame(issues),use_container_width=True,hide_index=True)
             else:
-                st.caption("Aucune catégorie renseignée.")
+                st.caption("Aucune anomalie détaillée fournie par le rapport.")
         else:
-            st.caption("Les catégories apparaîtront après l'enregistrement des observations.")
+            st.info("Rapport qualité non disponible.")
 
-        st.caption(
-            "Répartition circulaire des niveaux de risque. "
-            "Les catégories ne constituent pas une décision réglementaire de conformité."
-        )
-
-    with right:
-        st.markdown('<div class="fnx-section-title">Recent Activity</div>', unsafe_allow_html=True)
-        activity = []
-        if not history.empty:
-            for _, row in history.tail(8).iterrows():
-                activity.append({
-                    "Date": _text(row.get("analysis_date", row.get("created_at", ""))),
-                    "Sample ID": _text(row.get("batch_id", "")),
-                    "Product": _text(row.get("product_name", "")),
-                    "Result": _text(row.get("risk_level", "")),
-                })
-        if not research.empty:
-            for _, row in research.tail(8).iterrows():
-                activity.append({
-                    "Date": _text(row.get("analysis_date", row.get("created_at", ""))),
-                    "Sample ID": _text(row.get("batch_id", "")),
-                    "Product": _text(row.get("product_name", "")),
-                    "Result": "Research observation",
-                })
-        if activity:
-            activity_df = pd.DataFrame(activity)
-            activity_df["_sort"] = pd.to_datetime(activity_df["Date"], errors="coerce", utc=True)
-            activity_df = activity_df.sort_values("_sort", ascending=False, na_position="last").drop(columns="_sort")
-            st.dataframe(activity_df.head(6), use_container_width=True, hide_index=True, height=210)
-        else:
-            st.info("Aucune activité récente.")
-
-        st.markdown('<div class="fnx-section-title">Analysis History</div>', unsafe_allow_html=True)
-        if not history.empty:
-            history_rows = []
-            for _, row in history.tail(7).iloc[::-1].iterrows():
-                history_rows.append({
-                    "Date": _text(row.get("analysis_date", "")),
-                    "Sample ID": _text(row.get("batch_id", "")),
-                    "Product": _text(row.get("product_name", "")),
-                    "Analyst": _text(row.get("analyst", row.get("analyst_name", "—"))) or "—",
-                    "Result": _text(row.get("risk_level", "")),
-                })
-            st.dataframe(
-                pd.DataFrame(history_rows),
-                use_container_width=True,
-                hide_index=True,
-                height=245,
-            )
-        else:
-            st.info("Aucun historique disponible.")
-
-    # Less frequently used technical details remain accessible without
-    # pushing the main dashboard below the fold.
-    with st.expander("Data Quality & System Status", expanded=False):
-        q1, q2, q3 = st.columns(3)
-        q1.metric("Quality Score", score_text)
-        q2.metric("Research Observations", len(research))
-        q3.metric("Exact Duplicates", _safe_duplicates(research))
-
-        issues = _engine_issues(quality_report)
-        if issues:
-            st.markdown("**Quality issues to review**")
-            st.dataframe(pd.DataFrame(issues), use_container_width=True, hide_index=True)
-        elif research.empty:
-            st.info("En attente de données pour le contrôle qualité.")
-        else:
-            st.success("Aucune anomalie signalée par le rapport qualité.")
-
-        if isinstance(pipeline_status, dict) and pipeline_status:
-            st.markdown("**FOODNEXA System Pipeline**")
-            for name, status in pipeline_status.items():
-                if status is True:
-                    st.success(f"{name} — Disponible")
-                elif status is False:
-                    st.warning(f"{name} — Indisponible")
-                else:
-                    st.info(f"{name} — Statut non confirmé")
-
-    st.caption(
-        "FOODNEXA est un prototype expérimental de Food Safety Risk Intelligence. "
-        "Les indicateurs ne remplacent pas les analyses de laboratoire, "
-        "l'expertise scientifique ou les exigences réglementaires applicables."
-    )
+    st.markdown('<div class="fx-muted" style="padding:10px 2px 0">FOODNEXA est un prototype expérimental fondé sur des règles explicables. Les indicateurs sont descriptifs et ne remplacent ni les analyses de laboratoire, ni l’expertise scientifique, ni les exigences réglementaires. Le tableau de bord est en lecture seule.</div>',unsafe_allow_html=True)
