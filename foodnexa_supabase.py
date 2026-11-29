@@ -316,18 +316,28 @@ def get_traceability_events(batch_id: str, limit: int = 200) -> list[dict]:
 
 
 def test_supabase_connection() -> dict:
-    """Read-only check of all five verified FOODNEXA tables."""
+    """Read-only check of all five verified FOODNEXA tables.
+
+    research_observations uses observation_id as its primary key; the
+    remaining four tables use id. Do not assume every table has an id column.
+    """
     client = get_supabase_client()
-    tables = (
-        TABLE_RESEARCH, TABLE_RISK, TABLE_PROFILES, TABLE_TRACEABILITY, TABLE_LAB
+    checks = (
+        (TABLE_RESEARCH, "observation_id"),
+        (TABLE_RISK, "id"),
+        (TABLE_PROFILES, "id"),
+        (TABLE_TRACEABILITY, "id"),
+        (TABLE_LAB, "id"),
     )
     total_rows = 0
-    for table in tables:
-        result = client.table(table).select("id").limit(1).execute()
+    checked_tables = []
+    for table, primary_key in checks:
+        result = client.table(table).select(primary_key).limit(1).execute()
         total_rows += len(result.data or [])
+        checked_tables.append(table)
     return {
         "connected": True,
         "rows_returned": total_rows,
-        "tables_checked": list(tables),
-        "tables_count": len(tables),
+        "tables_checked": checked_tables,
+        "tables_count": len(checked_tables),
     }
