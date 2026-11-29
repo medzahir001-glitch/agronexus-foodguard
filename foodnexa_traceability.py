@@ -1,4 +1,4 @@
-"""FOODNEXA Batch Traceability V22.
+"""FOODNEXA Batch Traceability V23.
 
 Operational lot register and traceability event log. This module records
 information supplied by users; it does not certify legal compliance or
@@ -7,6 +7,7 @@ replace a validated recall procedure.
 from __future__ import annotations
 
 import json
+import math
 import os
 import uuid
 from datetime import date, datetime, timezone
@@ -45,9 +46,11 @@ def _normalize(row: dict[str, Any]) -> dict[str, Any]:
     item = dict(row)
     item["id"] = str(item.get("id") or uuid.uuid4())
     item["events"] = _safe_events(item.get("events"))
+    profile_id = item.get("product_profile_id")
+    item["product_profile_id"] = str(profile_id).strip() if profile_id and str(profile_id).strip() else None
     for key in (
-        "product_profile_id", "product_name", "product_category", "supplier_name",
-        "supplier_batch_code", "origin_country", "quantity", "quantity_unit", "receiving_temperature_c",
+        "product_name", "product_category", "supplier_name", "supplier_batch_code",
+        "origin_country", "quantity", "quantity_unit", "receiving_temperature_c",
         "destination", "storage_conditions", "current_status", "notes",
         "created_at", "updated_at",
     ):
@@ -96,13 +99,19 @@ def load_batches() -> tuple[list[dict[str, Any]], str, str | None]:
             response = client.table(TABLE_NAME).select("*").order("created_at", desc=True).execute()
             return [_normalize(x) for x in (response.data or [])], "Supabase", None
         except Exception as exc:
-            return _local_read(), "JSON local (secours)", f"{type(exc).__name__}: vérifier la migration SQL V22 et les accès Supabase"
+            return _local_read(), "JSON local (secours)", f"{type(exc).__name__}: vérifier la migration UUID V23 et les accès Supabase"
     return _local_read(), "JSON local", "Supabase non configuré pour le module de traçabilité."
 
 
 def save_batch(batch: dict[str, Any]) -> tuple[bool, str, str | None]:
     item = _normalize(batch)
     item["updated_at"] = _now()
+    profile_id = item.get("product_profile_id")
+    if profile_id:
+        try:
+            uuid.UUID(str(profile_id))
+        except (ValueError, TypeError, AttributeError):
+            return False, "Aucun stockage", "Identifiant du profil produit invalide : UUID attendu."
     client = _client()
     if client:
         try:
@@ -115,7 +124,7 @@ def save_batch(batch: dict[str, Any]) -> tuple[bool, str, str | None]:
                 pass
             return True, "Supabase", None
         except Exception as exc:
-            error = f"{type(exc).__name__}: migration SQL V22 ou accès à vérifier"
+            error = f"{type(exc).__name__}: vérifier la colonne UUID, la clé étrangère V23 et les accès Supabase"
     else:
         error = "Supabase non configuré; sauvegarde locale uniquement."
     current = [x for x in _local_read() if x["id"] != item["id"]]
@@ -138,14 +147,18 @@ def _date_text(value: str) -> str | None:
 
 
 def _completeness(batch: dict[str, Any]) -> tuple[int, int]:
-    required = ["batch_code", "product_name", "supplier_name", "supplier_batch_code", "received_date", "destination"]
-    return sum(bool(str(batch.get(k, "")).strip()) for k in required), len(required)
+    required = ["batch_code", "product_profile_id", "product_name", "supplier_name", "supplier_batch_code", "received_date", "destination"]
+    return sum(
+        batch.get(k) is not None and bool(str(batch.get(k)).strip())
+        for k in required
+    ), len(required)
 
 
 def _batch_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
     return pd.DataFrame([{
         "Code lot": x.get("batch_code", ""),
         "Produit": x.get("product_name", ""),
+        "Profil produit lié": "Oui" if x.get("product_profile_id") else "Non / historique",
         "Fournisseur": x.get("supplier_name", ""),
         "Lot fournisseur": x.get("supplier_batch_code", ""),
         "Réception": x.get("received_date", ""),
@@ -156,10 +169,10 @@ def _batch_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
 
 
 def render_traceability() -> None:
-    from foodnexa_product_library import CATEGORIES, load_profiles
+    from foodnexa_product_library import load_profiles
 
     batches, storage_mode, storage_error = load_batches()
-    profiles, _, _ = load_profiles()
+    profiles, profile_storage_mode, profile_storage_error = load_profiles()
     st.title("🔗 Batch Traceability")
     st.caption("Registre des lots, fournisseurs, mouvements et événements de traçabilité.")
     st.info("Ce module conserve les informations déclarées par l'utilisateur. Il aide à retrouver les lots et leurs événements, mais ne constitue pas à lui seul une procédure de rappel validée ni une preuve de conformité réglementaire.")
@@ -174,7 +187,7 @@ def render_traceability() -> None:
     k4.metric("Lots bloqués", blocked)
     st.caption(f"Stockage : **{storage_mode}**")
     if storage_error:
-        st.warning(storage_error + " Une sauvegarde JSON locale est utilisée si possible; sur Streamlit Cloud, appliquer la migration V22 pour une conservation durable.")
+        st.warning(storage_error + " Une sauvegarde JSON locale peut servir de secours, mais ne confirme pas une écriture dans Supabase. Vérifiez la migration UUID V23 et les Secrets.")
 
     tab_overview, tab_new, tab_detail, tab_dossier, tab_search = st.tabs(["Vue d'ensemble", "Enregistrer un lot", "Détail & événements", "Dossier scientifique", "Recherche / traçabilité"])
 
@@ -192,67 +205,98 @@ def render_traceability() -> None:
 
     with tab_new:
         st.subheader("Créer une fiche de lot")
-        profile_labels = {str(p.get("id")): f"{p.get('product_name', 'Produit')} — {p.get('product_category', '')}" for p in profiles}
-        with st.form("fnx_trace_new_batch", clear_on_submit=True):
-            profile_options = [""] + list(profile_labels.keys())
-            selected_profile = st.selectbox("Profil produit (facultatif)", profile_options, format_func=lambda x: "Sans profil lié" if not x else profile_labels.get(x, x))
-            if not selected_profile:
-                manual_product_name = st.text_input("Nom du produit *")
-                manual_product_category = st.selectbox("Catégorie du produit", CATEGORIES)
-            else:
-                manual_product_name = ""
-                manual_product_category = ""
-            col1, col2 = st.columns(2)
-            batch_code = col1.text_input("Code lot FOODNEXA *", placeholder="Ex. LOT-2026-001")
-            supplier = col2.text_input("Fournisseur *")
-            supplier_batch = col1.text_input("Code lot fournisseur *")
-            origin = col2.text_input("Origine / pays")
-            received = col1.text_input("Date de réception (AAAA-MM-JJ) *", placeholder="2026-11-17")
-            production = col2.text_input("Date de production (AAAA-MM-JJ)", placeholder="2026-11-16")
-            expiry = col1.text_input("Date limite / expiration (AAAA-MM-JJ)", placeholder="2026-11-30")
-            destination = col2.text_input("Destination / site de stockage *")
-            q1, q2 = st.columns(2)
-            quantity = q1.number_input("Quantité", min_value=0.0, value=0.0, step=1.0)
-            unit = q2.selectbox("Unité", ["kg", "g", "L", "mL", "unités", "cartons", "palettes", "Autre"])
-            temp = st.text_input("Température à réception (°C)", placeholder="Ex. 4.0")
-            storage = st.text_input("Conditions de stockage", placeholder="Ex. Réfrigéré — consigne documentée")
-            status = st.selectbox("Statut initial", STATUSES, index=0)
-            notes = st.text_area("Notes / référence documentaire", height=80)
-            submitted = st.form_submit_button("Enregistrer le lot", type="primary", use_container_width=True)
-        if submitted:
-            try:
-                if not batch_code.strip() or not supplier.strip() or not supplier_batch.strip() or not received.strip() or not destination.strip() or (not selected_profile and not manual_product_name.strip()):
-                    st.error("Complétez les champs obligatoires marqués *.")
-                elif any(str(x.get("batch_code", "")).strip().lower() == batch_code.strip().lower() for x in batches):
-                    st.error("Ce code lot FOODNEXA existe déjà. Utilisez un code unique.")
-                else:
-                    profile = next((p for p in profiles if str(p.get("id")) == selected_profile), None)
-                    if temp.strip():
-                        float(temp)
-                    item = {
-                        "id": str(uuid.uuid4()), "batch_code": batch_code.strip(),
-                        "product_profile_id": selected_profile or "",
-                        "product_name": profile.get("product_name", "") if profile else manual_product_name.strip(),
-                        "product_category": profile.get("product_category", "") if profile else manual_product_category,
-                        "supplier_name": supplier.strip(), "supplier_batch_code": supplier_batch.strip(),
-                        "origin_country": origin.strip(), "received_date": _date_text(received),
-                        "production_date": _date_text(production), "expiry_date": _date_text(expiry),
-                        "quantity": quantity, "quantity_unit": unit,
-                        "receiving_temperature_c": temp.strip(), "destination": destination.strip(),
-                        "storage_conditions": storage.strip(), "current_status": status,
-                        "notes": notes.strip(),
-                        "events": [{"event_id": str(uuid.uuid4()), "event_type": "Création du lot", "event_date": _now(), "location": destination.strip(), "actor": "Utilisateur FOODNEXA", "notes": "Fiche de lot créée."}],
-                    }
-                    ok, backend, error = save_batch(item)
-                    if ok:
-                        st.success(f"Lot enregistré dans {backend}.")
-                        if error:
-                            st.warning(error)
-                        st.rerun()
+        profile_labels = {
+            str(p.get("id")): f"{p.get('product_name', 'Produit')} — {p.get('product_category', '')}"
+            for p in profiles if p.get("id")
+        }
+        if profile_storage_mode != "Supabase":
+            st.warning(
+                "Création opérationnelle suspendue : les profils produits doivent être chargés depuis Supabase "
+                "pour garantir que la clé étrangère UUID référence un profil réellement enregistré. "
+                f"Stockage actuel des profils : {profile_storage_mode}."
+            )
+            if profile_storage_error:
+                st.caption(profile_storage_error)
+        elif not profile_labels:
+            st.info("Aucun profil produit disponible dans Supabase. Créez d'abord un profil dans Product Intelligence Library.")
+        else:
+            with st.form("fnx_trace_new_batch_v23", clear_on_submit=True):
+                selected_profile = st.selectbox(
+                    "Profil produit obligatoire *",
+                    options=list(profile_labels.keys()),
+                    format_func=lambda x: profile_labels.get(x, x),
+                    help="Chaque nouveau lot doit être rattaché à un profil produit existant dans Supabase.",
+                )
+                col1, col2 = st.columns(2)
+                batch_code = col1.text_input("Code lot FOODNEXA *", placeholder="Ex. LOT-2026-001")
+                supplier = col2.text_input("Fournisseur *")
+                supplier_batch = col1.text_input("Code lot fournisseur *")
+                origin = col2.text_input("Origine / pays")
+                received = col1.text_input("Date de réception (AAAA-MM-JJ) *", placeholder="2026-11-29")
+                production = col2.text_input("Date de production (AAAA-MM-JJ)", placeholder="2026-11-28")
+                expiry = col1.text_input("Date limite / expiration (AAAA-MM-JJ)", placeholder="2026-12-15")
+                destination = col2.text_input("Destination / site de stockage *")
+                q1, q2 = st.columns(2)
+                quantity = q1.number_input("Quantité *", min_value=0.001, value=1.0, step=1.0)
+                unit = q2.selectbox("Unité", ["kg", "g", "L", "mL", "unités", "cartons", "palettes", "Autre"])
+                temp = st.text_input("Température à réception (°C)", placeholder="Ex. 4.0")
+                storage = st.text_input("Conditions de stockage", placeholder="Ex. Réfrigéré — consigne documentée")
+                status = st.selectbox("Statut initial", STATUSES, index=0)
+                notes = st.text_area("Notes / référence documentaire", height=80)
+                submitted = st.form_submit_button("Enregistrer le lot", type="primary", use_container_width=True)
+            if submitted:
+                try:
+                    required_values = [batch_code, supplier, supplier_batch, received, destination]
+                    if not all(str(value).strip() for value in required_values):
+                        st.error("Complétez tous les champs obligatoires marqués *.")
+                    elif not selected_profile or selected_profile not in profile_labels:
+                        st.error("Sélectionnez un profil produit valide du catalogue Supabase.")
+                    elif any(str(x.get("batch_code", "")).strip().casefold() == batch_code.strip().casefold() for x in batches):
+                        st.error("Ce code lot FOODNEXA existe déjà. Utilisez un code unique.")
                     else:
-                        st.error(f"Échec de sauvegarde : {error}")
-            except ValueError as exc:
-                st.error(str(exc) if "AAAA-MM-JJ" in str(exc) else "Valeur numérique ou date invalide. Vérifiez les champs.")
+                        profile = next((p for p in profiles if str(p.get("id")) == selected_profile), None)
+                        if profile is None:
+                            st.error("Le profil sélectionné n'existe plus. Actualisez le catalogue puis réessayez.")
+                        else:
+                            # Ensure the selected ID is a real UUID before sending it to Postgres.
+                            uuid.UUID(selected_profile)
+                            received_date = _date_text(received)
+                            production_date = _date_text(production)
+                            expiry_date = _date_text(expiry)
+                            if expiry_date and received_date and date.fromisoformat(expiry_date) < date.fromisoformat(received_date):
+                                raise ValueError("La date d'expiration ne peut pas précéder la date de réception.")
+                            if expiry_date and production_date and date.fromisoformat(expiry_date) < date.fromisoformat(production_date):
+                                raise ValueError("La date d'expiration ne peut pas précéder la date de production.")
+                            if temp.strip():
+                                temperature = float(temp)
+                                if not math.isfinite(temperature):
+                                    raise ValueError("La température doit être un nombre fini.")
+                            item = {
+                                "id": str(uuid.uuid4()), "batch_code": batch_code.strip(),
+                                "product_profile_id": selected_profile,
+                                "product_name": profile.get("product_name", ""),
+                                "product_category": profile.get("product_category", ""),
+                                "supplier_name": supplier.strip(), "supplier_batch_code": supplier_batch.strip(),
+                                "origin_country": origin.strip(), "received_date": received_date,
+                                "production_date": production_date, "expiry_date": expiry_date,
+                                "quantity": float(quantity), "quantity_unit": unit,
+                                "receiving_temperature_c": temp.strip(), "destination": destination.strip(),
+                                "storage_conditions": storage.strip(), "current_status": status,
+                                "notes": notes.strip(),
+                                "events": [{"event_id": str(uuid.uuid4()), "event_type": "Création du lot", "event_date": _now(), "location": destination.strip(), "actor": "Utilisateur FOODNEXA", "notes": "Fiche de lot créée."}],
+                            }
+                            ok, backend, error = save_batch(item)
+                            if ok and backend == "Supabase":
+                                st.success("Lot enregistré durablement dans Supabase et lié au profil produit.")
+                                st.rerun()
+                            elif ok:
+                                st.warning("Lot sauvegardé uniquement dans le JSON local. Il n'a pas été enregistré dans Supabase; ne le considérez pas comme un lot synchronisé.")
+                                if error:
+                                    st.caption(error)
+                            else:
+                                st.error(f"Échec de sauvegarde : {error}")
+                except ValueError as exc:
+                    st.error(str(exc) if any(word in str(exc) for word in ("AAAA-JJ", "date", "Date", "température")) else "Valeur numérique, UUID ou date invalide. Vérifiez les champs.")
 
     with tab_detail:
         st.subheader("Consulter un lot et ajouter un événement")
@@ -291,9 +335,11 @@ def render_traceability() -> None:
             if add_event:
                 if event_temp.strip():
                     try:
-                        float(event_temp)
+                        parsed_event_temp = float(event_temp)
+                        if not math.isfinite(parsed_event_temp):
+                            raise ValueError
                     except ValueError:
-                        st.error("La température doit être numérique.")
+                        st.error("La température doit être un nombre fini.")
                         st.stop()
                 new_event = {"event_id": str(uuid.uuid4()), "event_type": event_type, "event_date": _now(), "location": location.strip(), "actor": actor.strip(), "temperature_c": event_temp.strip(), "notes": event_notes.strip()}
                 item["events"] = item.get("events", []) + [new_event]
@@ -403,4 +449,4 @@ def render_traceability() -> None:
             st.info("Aucun lot correspondant aux filtres.")
 
     st.divider()
-    st.caption("FOODNEXA V22 — Traçabilité opérationnelle. La qualité des données dépend des informations et justificatifs saisis par les utilisateurs.")
+    st.caption("FOODNEXA V23 — Traçabilité opérationnelle. La qualité des données dépend des informations et justificatifs saisis par les utilisateurs.")
