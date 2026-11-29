@@ -1316,7 +1316,7 @@ def load_risk_history():
                 else "Non évalué"
             ),
             "confidence": item.get("confidence"),
-            "data_completeness": item.get("data_completeness", item.get("confidence")),
+            "data_completeness": item.get("data_completeness"),
             "analysis_status": item.get("analysis_status", "Complete"),
             "reasons": _as_text_list(item.get("reasons")),
             "recommendations": _as_text_list(item.get("recommendations")),
@@ -1342,9 +1342,9 @@ def load_risk_history():
             signature = []
             for field in signature_fields:
                 if field == "data_completeness":
-                    value = record.get(field, record.get("confidence"))
-                    if _is_missing_or_blank(value):
-                        value = record.get("confidence")
+                    # Never reinterpret legacy confidence as data completeness.
+                    # Statistical confidence is not implemented by this prototype.
+                    value = record.get(field)
                 elif field == "analysis_status":
                     value = record.get(field)
                     if _is_missing_or_blank(value):
@@ -1666,7 +1666,7 @@ elif page == "🔬 Nouvelle analyse":
                 product_name=product_name.strip(),
                 risk_score=float(report["risk_score"]) if report["risk_score"] is not None else None,
                 risk_level=report["risk_level"] if report["analysis_complete"] else None,
-                confidence=completeness,
+                confidence=None,
                 data_completeness=completeness,
                 analysis_status="Complete" if report["analysis_complete"] else "Données incomplètes",
                 inputs={
