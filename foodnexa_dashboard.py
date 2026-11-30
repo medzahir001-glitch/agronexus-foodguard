@@ -223,6 +223,112 @@ def _quality_bars(report: Any):
     else: st.bar_chart(qdf.set_index("Dimension"))
 
 
+
+def _quality_details(report: Any):
+    """Present the quality report as readable dashboard sections, never raw JSON."""
+    if not isinstance(report, dict):
+        st.info("Rapport qualité non disponible.")
+        return
+
+    quality_score = _score(report)
+    readiness = report.get("research_readiness")
+    try:
+        readiness = float(readiness)
+        if not math.isfinite(readiness):
+            readiness = None
+    except (TypeError, ValueError):
+        readiness = None
+
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.metric("Score qualité", f"{quality_score:.1f}%" if quality_score is not None else "N/D")
+    with k2:
+        st.metric("Research Readiness", f"{readiness:.1f}%" if readiness is not None else "N/D")
+    with k3:
+        st.metric("Observations", _safe(report.get("rows"), "N/D"))
+    with k4:
+        st.metric("Anomalies documentées", _safe(report.get("issue_count"), "N/D"))
+
+    readiness_label = report.get("readiness_label")
+    if not _empty(readiness_label):
+        st.caption(f"État de préparation : {readiness_label}")
+
+    interpretation = report.get("interpretation")
+    if not _empty(interpretation):
+        st.info(str(interpretation))
+    message = report.get("message")
+    if not _empty(message):
+        st.caption(str(message))
+
+    components = report.get("score_components", {})
+    if isinstance(components, dict) and components:
+        st.markdown("**Composantes du score qualité**")
+        comp_rows = []
+        for name, value in components.items():
+            try:
+                number = float(value)
+                if math.isfinite(number):
+                    comp_rows.append({"Dimension": str(name), "Résultat": f"{number:.1f}%"})
+            except (TypeError, ValueError):
+                continue
+        if comp_rows:
+            st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+
+    coverage = report.get("coverage", {})
+    if isinstance(coverage, dict) and coverage:
+        st.markdown("**Couverture des données**")
+        coverage_rows = []
+        for group, detail in coverage.items():
+            if group == "Analyses par domaine" and isinstance(detail, dict):
+                for domain, values in detail.items():
+                    if isinstance(values, dict):
+                        coverage_rows.append({
+                            "Groupe": "Analyses par domaine",
+                            "Domaine": str(domain),
+                            "Champs renseignés": f"{_safe(values.get('available'), '0')} / {_safe(values.get('possible'), '0')}",
+                            "Couverture": f"{float(values.get('percent', 0)):.1f}%" if _is_number(values.get("percent")) else "N/D",
+                        })
+            elif isinstance(detail, dict):
+                coverage_rows.append({
+                    "Groupe": str(group),
+                    "Domaine": "—",
+                    "Champs renseignés": f"{_safe(detail.get('available'), '0')} / {_safe(detail.get('possible'), '0')}",
+                    "Couverture": f"{float(detail.get('percent', 0)):.1f}%" if _is_number(detail.get("percent")) else "N/D",
+                })
+        if coverage_rows:
+            st.dataframe(pd.DataFrame(coverage_rows), use_container_width=True, hide_index=True)
+
+    issue_counts = report.get("issue_counts_by_type", {})
+    if isinstance(issue_counts, dict) and issue_counts:
+        st.markdown("**Répartition des anomalies**")
+        count_rows = [{"Type": str(kind), "Nombre": int(value)} for kind, value in issue_counts.items()
+                      if _is_number(value)]
+        if count_rows:
+            st.dataframe(pd.DataFrame(count_rows), use_container_width=True, hide_index=True)
+
+    issues = report.get("issues", [])
+    if isinstance(issues, list) and issues:
+        st.markdown("**Détail des anomalies détectées**")
+        issue_df = pd.DataFrame(issues)
+        if not issue_df.empty:
+            st.dataframe(issue_df, use_container_width=True, hide_index=True)
+    else:
+        st.caption("Aucune anomalie détaillée n’est fournie par le rapport.")
+
+    st.caption(
+        f"Colonnes disponibles dans le dataset : {_safe(report.get('columns'), 'N/D')} · "
+        f"Doublons exacts signalés par le rapport : {_safe(report.get('duplicates'), 'N/D')}"
+    )
+
+
+def _is_number(value: Any) -> bool:
+    try:
+        number = float(value)
+        return math.isfinite(number)
+    except (TypeError, ValueError):
+        return False
+
+
 def _activity(history: pd.DataFrame,research: pd.DataFrame):
     rows=[]
     for _,r in history.iterrows():
@@ -341,14 +447,6 @@ def render_dashboard(history_data=None,research_data=None,quality_report=None,pi
     _end_panel()
 
     with st.expander("Détails du contrôle qualité et anomalies",expanded=False):
-        if isinstance(quality_report,dict):
-            st.write({k:v for k,v in quality_report.items() if k not in {"issues"}})
-            issues=quality_report.get("issues",[])
-            if isinstance(issues,list) and issues:
-                st.dataframe(pd.DataFrame(issues),use_container_width=True,hide_index=True)
-            else:
-                st.caption("Aucune anomalie détaillée fournie par le rapport.")
-        else:
-            st.info("Rapport qualité non disponible.")
+        _quality_details(quality_report)
 
     st.markdown('<div class="fx-muted" style="padding:10px 2px 0">FOODNEXA est un prototype expérimental fondé sur des règles explicables. Les indicateurs sont descriptifs et ne remplacent ni les analyses de laboratoire, ni l’expertise scientifique, ni les exigences réglementaires. Le tableau de bord est en lecture seule.</div>',unsafe_allow_html=True)
