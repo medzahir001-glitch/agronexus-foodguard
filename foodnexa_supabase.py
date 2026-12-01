@@ -1,6 +1,7 @@
-"""
-FOODNEXA Supabase connector aligned with the five verified public tables.
-No destructive operations are performed.
+"""FOODNEXA Supabase connector aligned with the five verified public tables.
+
+Safe persistence layer: no DELETE, TRUNCATE, or destructive schema operations.
+Existing traceability lot metadata is preserved when risk assessments are saved.
 """
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ from functools import lru_cache
 from math import isfinite
 from numbers import Real
 from typing import Any, Optional
-from uuid import uuid4
+from uuid import UUID, uuid4
 import json
 
 import streamlit as st
@@ -79,23 +80,43 @@ def _text_value(value: Any) -> Optional[str]:
     return str(value)
 
 
+def _find_lot_by_code(batch_code: str) -> Optional[dict]:
+    rows = (
+        get_supabase_client().table(TABLE_TRACEABILITY)
+        .select("id,batch_code,product_name,current_status")
+        .eq("batch_code", batch_code).limit(1).execute().data or []
+    )
+    return rows[0] if rows else None
+
+
 def register_lot(batch_id: str, product_name: str, status: str = "En attente") -> dict:
-    """Compatibility helper backed by the real traceability table."""
+    """Return the matching lot; create only if it does not already exist.
+
+    Existing current_status and other metadata are never overwritten here.
+    """
     code = str(batch_id or "").strip()
     product = str(product_name or "").strip()
     if not code or not product:
         raise ValueError("batch_id et product_name sont obligatoires.")
+
+    existing = _find_lot_by_code(code)
+    if existing:
+        # Fill a genuinely empty product name only; preserve all other lot data.
+        if not str(existing.get("product_name") or "").strip():
+            updated = (
+                get_supabase_client().table(TABLE_TRACEABILITY)
+                .update({"product_name": product})
+                .eq("id", existing["id"]).execute()
+            )
+            return _first_row(updated, {**existing, "product_name": product})
+        return existing
+
     payload = {
         "batch_code": code,
         "product_name": product,
         "current_status": status or "En attente",
     }
-    result = (
-        get_supabase_client()
-        .table(TABLE_TRACEABILITY)
-        .upsert(payload, on_conflict="batch_code")
-        .execute()
-    )
+    result = get_supabase_client().table(TABLE_TRACEABILITY).insert(payload).execute()
     return _first_row(result, payload)
 
 
@@ -117,13 +138,10 @@ def save_risk_assessment(
     if not code or not product:
         raise ValueError("batch_id et product_name sont obligatoires.")
 
-    # Best-effort lot registration. Risk persistence must not depend on it.
-    try:
-        register_lot(code, product)
-    except Exception:
-        pass
+    # The risk table has an FK to traceability_batches.batch_code.
+    # Do not hide a registration/FK failure: report it to the caller.
+    register_lot(code, product)
 
-    # The verified risk_assessments table has no product_name column.
     payload = _clean_record({
         "batch_id": code,
         "risk_score": risk_score,
@@ -140,8 +158,35 @@ def save_risk_assessment(
     return _first_row(result, payload)
 
 
+def _resolve_traceability_link(batch_code: str, supplied_id: Any = None) -> Optional[str]:
+    """Resolve only an exact, verified UUID/code relationship; never guess."""
+    client = get_supabase_client()
+    if supplied_id:
+        candidate = str(supplied_id).strip()
+        try:
+            UUID(candidate)
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("traceability_batch_id doit être un UUID valide.")
+        rows = (
+            client.table(TABLE_TRACEABILITY).select("id,batch_code")
+            .eq("id", candidate).limit(1).execute().data or []
+        )
+        if not rows:
+            raise ValueError("Le lot de traçabilité sélectionné n'existe plus dans Supabase.")
+        if str(rows[0].get("batch_code") or "").strip() != batch_code:
+            raise ValueError(
+                "Le batch_id de l'observation ne correspond pas au lot de traçabilité sélectionné."
+            )
+        return str(rows[0]["id"])
+
+    # Manual batch code: exact lookup is safe because batch_code is UNIQUE.
+    # If no matching lot exists, keep the FK NULL instead of inventing a link.
+    found = _find_lot_by_code(batch_code)
+    return str(found["id"]) if found and found.get("id") else None
+
+
 def save_research_observation(observation: dict) -> dict:
-    """Insert one distinct observation; do not upsert by batch_id."""
+    """Insert one distinct observation and attach only a verified lot UUID."""
     if not isinstance(observation, dict):
         raise TypeError("observation doit être un dictionnaire.")
     item = _clean_record(observation)
@@ -165,10 +210,13 @@ def save_research_observation(observation: dict) -> dict:
     payload = {k: v for k, v in item.items() if k in allowed}
     payload["batch_id"] = batch_code
     payload["observation_id"] = str(item.get("observation_id") or uuid4())
-    if item.get("traceability_batch_id"):
-        payload["traceability_batch_id"] = str(item["traceability_batch_id"])
 
-    # These six columns are NOT NULL JSONB objects in the verified schema.
+    resolved_id = _resolve_traceability_link(
+        batch_code, item.get("traceability_batch_id")
+    )
+    # Always include explicit NULL when there is no exact matching lot.
+    payload["traceability_batch_id"] = resolved_id
+
     for field in (
         "process_data", "physicochemical_results", "microbiological_results",
         "contaminant_results", "sensory_results", "packaging_results",
@@ -179,7 +227,7 @@ def save_research_observation(observation: dict) -> dict:
         elif not isinstance(value, dict):
             raise TypeError(f"{field} doit être un objet JSON (dictionnaire).")
 
-    # The verified schema defines these two columns as TEXT, not JSONB.
+    # These two verified schema columns are TEXT, not JSONB.
     for field in ("analysis_units", "analysis_methods"):
         if field in payload:
             payload[field] = _text_value(payload[field])
@@ -197,25 +245,17 @@ def save_research_dataset(records: list[dict]) -> int:
 
 
 def get_lots(limit: int = 100) -> list[dict]:
-    """Legacy app API, now reading the current traceability register."""
     result = (
-        get_supabase_client()
-        .table(TABLE_TRACEABILITY)
-        .select("*")
-        .order("created_at", desc=True)
-        .limit(max(1, int(limit)))
-        .execute()
+        get_supabase_client().table(TABLE_TRACEABILITY).select("*")
+        .order("created_at", desc=True).limit(max(1, int(limit))).execute()
     )
     return result.data or []
 
 
 def get_risk_assessments(batch_id: Optional[str] = None, limit: int = 100) -> list[dict]:
     query = (
-        get_supabase_client()
-        .table(TABLE_RISK)
-        .select("*")
-        .order("analysis_date", desc=True)
-        .limit(max(1, int(limit)))
+        get_supabase_client().table(TABLE_RISK).select("*")
+        .order("analysis_date", desc=True).limit(max(1, int(limit)))
     )
     if batch_id:
         query = query.eq("batch_id", str(batch_id).strip())
@@ -273,7 +313,6 @@ def add_traceability_event(
     responsible_person: Optional[str] = None,
     metadata: Optional[dict] = None,
 ) -> dict:
-    """Append an event to the events JSONB array on the matching traceability lot."""
     code, kind = str(batch_id or "").strip(), str(event_type or "").strip()
     if not code or not kind:
         raise ValueError("batch_id et event_type sont obligatoires.")
@@ -316,14 +355,14 @@ def get_traceability_events(batch_id: str, limit: int = 200) -> list[dict]:
 
 
 def test_supabase_connection() -> dict:
-    """Read-only check of all five verified FOODNEXA tables.
+    """Read-only check of the five verified tables and their real key columns.
 
-    research_observations uses observation_id as its primary key; the
-    remaining four tables use id. Do not assume every table has an id column.
+    research_observations has primary key `id`; `observation_id` is a separate
+    UUID identifier used by the app for observation identity/reconciliation.
     """
     client = get_supabase_client()
     checks = (
-        (TABLE_RESEARCH, "observation_id"),
+        (TABLE_RESEARCH, "id,observation_id"),
         (TABLE_RISK, "id"),
         (TABLE_PROFILES, "id"),
         (TABLE_TRACEABILITY, "id"),
@@ -331,8 +370,8 @@ def test_supabase_connection() -> dict:
     )
     total_rows = 0
     checked_tables = []
-    for table, primary_key in checks:
-        result = client.table(table).select(primary_key).limit(1).execute()
+    for table, columns in checks:
+        result = client.table(table).select(columns).limit(1).execute()
         total_rows += len(result.data or [])
         checked_tables.append(table)
     return {
