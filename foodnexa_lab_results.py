@@ -1,9 +1,9 @@
-"""FOODNEXA V23 — Laboratory Results Management.
+"""FOODNEXA V1 — Laboratory Results Management.
 Records measured laboratory observations and links them to traceability batches.
 A blank/not-tested result is never interpreted as zero or a negative result.
 """
 from __future__ import annotations
-import json, os, uuid
+import json, uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -19,14 +19,9 @@ STATUSES = ["À examiner", "Conforme selon la référence saisie", "Non conforme
 
 def _now(): return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
-def _client():
-    try: url, key = st.secrets.get("SUPABASE_URL"), st.secrets.get("SUPABASE_KEY")
-    except Exception: url, key = os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY")
-    if not url or not key: return None
-    try:
-        from supabase import create_client
-        return create_client(str(url), str(key))
-    except Exception: return None
+def _shared_lab_functions():
+    from foodnexa_supabase import get_lab_results, save_lab_result
+    return get_lab_results, save_lab_result
 
 def _normalize(x: dict[str, Any]):
     r = dict(x)
@@ -45,31 +40,38 @@ def _local_write(rows):
     LOCAL_FILE.write_text(json.dumps({"version": 1, "results": rows}, ensure_ascii=False, indent=2), encoding="utf-8")
 
 def load_results():
-    c = _client()
-    if c:
-        try:
-            res = c.table(TABLE_NAME).select("*").order("created_at", desc=True).execute()
-            return [_normalize(x) for x in (res.data or [])], "Supabase", None
-        except Exception as e:
-            return _local_read(), "JSON local (secours)", f"{type(e).__name__}: vérifier la migration SQL V23 et les permissions Supabase."
-    return _local_read(), "JSON local", "Supabase non configuré pour les résultats de laboratoire."
+    try:
+        get_lab_results, _ = _shared_lab_functions()
+        rows = get_lab_results()
+        return [_normalize(x) for x in rows], "Supabase", None
+    except Exception as e:
+        return _local_read(), "JSON local (secours)", (
+            f"{type(e).__name__}: {e}. Vérifiez la connexion Supabase et les permissions."
+        )
 
 def save_result(item):
-    item = _normalize(item); item["updated_at"] = _now()
-    c = _client(); error = None
-    if c:
-        try:
-            c.table(TABLE_NAME).upsert(item, on_conflict="id").execute()
-            rows = [x for x in _local_read() if x.get("id") != item["id"]] + [item]
-            try: _local_write(rows)
-            except Exception: pass
-            return True, "Supabase", None
-        except Exception as e: error = f"{type(e).__name__}: migration SQL V23 ou permissions à vérifier."
-    else: error = "Supabase non configuré; sauvegarde locale uniquement."
-    rows = [x for x in _local_read() if x.get("id") != item["id"]] + [item]
+    item = _normalize(item)
     try:
-        _local_write(rows); return True, "JSON local", error
-    except Exception as e: return False, "Aucun stockage", f"{type(e).__name__}: {e}"
+        _, save_lab_result = _shared_lab_functions()
+        saved = save_lab_result(item)
+        rows = [x for x in _local_read() if x.get("id") != item["id"]] + [saved]
+        try:
+            _local_write(rows)
+        except Exception:
+            pass
+        return True, "Supabase", None
+    except ValueError as e:
+        # Validation failures must not be saved as if they were valid records.
+        return False, "Aucun stockage", str(e)
+    except Exception as e:
+        # Keep the historical local fallback for connection/backend failures,
+        # but clearly report that Supabase did not confirm the write.
+        rows = [x for x in _local_read() if x.get("id") != item["id"]] + [item]
+        try:
+            _local_write(rows)
+            return True, "JSON local", f"Supabase : {type(e).__name__}: {e}"
+        except Exception as local_error:
+            return False, "Aucun stockage", f"Supabase : {e} | Stockage local : {local_error}"
 
 def _frame(rows):
     return pd.DataFrame([{
@@ -87,7 +89,7 @@ def render_lab_results():
     rows, storage, error = load_results()
     st.title("🧫 Laboratory Results Management")
     st.caption("Gestion des résultats d'analyses, méthodes, unités, laboratoires et rattachement aux lots FOODNEXA.")
-    st.warning("Saisissez uniquement les résultats réellement mesurés. « Non testé », une valeur vide, zéro et un résultat négatif sont des états différents. Le statut d'interprétation est déclaré par l'utilisateur et ne constitue pas une validation réglementaire automatique.")
+    st.warning("Saisissez uniquement les résultats réellement observés. « Non testé », une valeur vide, zéro et un résultat négatif sont différents. Le statut d'interprétation est une déclaration de l'utilisateur, pas une validation réglementaire automatique.")
     linked_ids = {str(x.get("batch_id")) for x in rows if x.get("batch_id")}
     c1,c2,c3,c4 = st.columns(4)
     c1.metric("Résultats enregistrés", len(rows)); c2.metric("Lots disponibles", len(batches)); c3.metric("Lots avec analyses", len(linked_ids)); c4.metric("Laboratoires", len({str(x.get('laboratory_name')).strip().lower() for x in rows if x.get('laboratory_name')}))
@@ -102,7 +104,7 @@ def render_lab_results():
         with st.form("fnx_lab_result_add", clear_on_submit=True):
             batch_id = st.selectbox("Lot FOODNEXA lié (recommandé)", opts, format_func=lambda v: "Aucun lot lié" if not v else labels.get(v,v))
             batch = next((b for b in batches if str(b.get("id")) == batch_id), {})
-            if not batches: st.caption("Aucun lot V22 disponible. Vous pouvez enregistrer un résultat sans rattachement, ou créer d'abord un lot dans Batch Traceability.")
+            if not batches: st.caption("Aucun lot disponible. Vous pouvez enregistrer un résultat sans rattachement, ou créer d'abord un lot dans Batch Traceability.")
             p1,p2 = st.columns(2)
             product_manual = p1.text_input("Produit si aucun lot lié", value="" if batch_id else "")
             sample_ref = p2.text_input("Référence échantillon")
@@ -147,6 +149,8 @@ def render_lab_results():
                 st.error("Saisissez le résultat qualitatif, ou choisissez Non testé.")
             elif result_type == "Présence / Absence" and qualitative == "— Sélectionner —":
                 st.error("Sélectionnez le résultat réellement observé : Présence, Absence ou Indéterminé.")
+            elif not batch_id and not product_manual.strip():
+                st.error("Sélectionnez un lot ou renseignez le nom du produit.")
             else:
                 from datetime import date
                 try:
