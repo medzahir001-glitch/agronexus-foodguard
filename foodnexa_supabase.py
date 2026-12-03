@@ -5,6 +5,7 @@ Existing traceability lot metadata is preserved when risk assessments are saved.
 """
 from __future__ import annotations
 
+from datetime import date, datetime
 from functools import lru_cache
 from math import isfinite
 from numbers import Real
@@ -78,6 +79,25 @@ def _text_value(value: Any) -> Optional[str]:
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return str(value)
+
+
+def _date_value(value: Any) -> Optional[str]:
+    """Convert supported date values to ISO format; blank values become NULL."""
+    value = _clean_value(value)
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    if isinstance(value, date):
+        return value.isoformat()
+    text_value = str(value).strip()
+    if not text_value:
+        return None
+    # Validate ISO dates before sending them to PostgreSQL.
+    try:
+        return date.fromisoformat(text_value[:10]).isoformat()
+    except ValueError as exc:
+        raise ValueError(f"Date invalide : {text_value}. Format attendu : AAAA-MM-JJ.") from exc
 
 
 def _find_lot_by_code(batch_code: str) -> Optional[dict]:
@@ -354,6 +374,135 @@ def get_traceability_events(batch_id: str, limit: int = 200) -> list[dict]:
     return list(reversed(events[-max(1, int(limit)):])) if isinstance(events, list) else []
 
 
+def get_lab_results(limit: int = 500) -> list[dict]:
+    """Read laboratory results from Supabase without modifying records."""
+    result = (
+        get_supabase_client().table(TABLE_LAB).select("*")
+        .order("created_at", desc=True).limit(max(1, int(limit))).execute()
+    )
+    return result.data or []
+
+
+def _find_traceability_lot_for_lab(item: dict) -> tuple[Optional[dict], str]:
+    """Find a lot by exact UUID or exact batch code; never infer a relationship."""
+    client = get_supabase_client()
+    supplied_id = str(
+        item.get("batch_id") or item.get("traceability_batch_id") or ""
+    ).strip()
+    supplied_code = str(item.get("batch_code") or "").strip()
+
+    if supplied_id:
+        try:
+            UUID(supplied_id)
+            is_uuid = True
+        except (ValueError, TypeError, AttributeError):
+            is_uuid = False
+
+        if is_uuid:
+            rows = (
+                client.table(TABLE_TRACEABILITY).select("id,batch_code,product_name")
+                .eq("id", supplied_id).limit(1).execute().data or []
+            )
+            if not rows:
+                raise ValueError("Le lot sélectionné n'existe pas dans Supabase.")
+            lot = rows[0]
+            actual_code = str(lot.get("batch_code") or "")
+            if supplied_code and supplied_code != actual_code:
+                raise ValueError("Le code du lot ne correspond pas à son UUID.")
+            return lot, actual_code
+
+        # A non-UUID batch_id is treated as a batch code, with exact matching only.
+        if not supplied_code:
+            supplied_code = supplied_id
+
+    if supplied_code:
+        lot = _find_lot_by_code(supplied_code)
+        if lot:
+            return lot, str(lot.get("batch_code") or "")
+
+    return None, supplied_code
+
+
+def save_lab_result(item: dict) -> dict:
+    """Insert one lab result into foodnexa_lab_results.
+
+    The batch foreign key is populated only after an exact lot lookup. No existing
+    lab result or traceability record is updated or deleted by this function.
+    """
+    if not isinstance(item, dict):
+        raise TypeError("Le résultat de laboratoire doit être un dictionnaire.")
+
+    data = _clean_record(item)
+    lot, batch_code = _find_traceability_lot_for_lab(data)
+
+    if not batch_code:
+        raise ValueError(
+            "Le code du lot est obligatoire. Sélectionnez un lot existant "
+            "ou saisissez son code exact."
+        )
+
+    product_name = str(
+        data.get("product_name") or (lot or {}).get("product_name") or ""
+    ).strip()
+    if not product_name:
+        raise ValueError("Le nom du produit est obligatoire.")
+
+    result_type = str(data.get("result_type") or "").strip()
+    allowed_types = {
+        "Quantitatif", "Qualitatif", "Présence / Absence", "Non testé"
+    }
+    if result_type not in allowed_types:
+        raise ValueError("Type de résultat invalide.")
+
+    result_value = data.get("result_value")
+    if result_type == "Quantitatif":
+        if result_value is None or result_value == "":
+            raise ValueError("Une valeur mesurée est obligatoire pour un résultat quantitatif.")
+        try:
+            result_value = float(result_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("La valeur mesurée doit être numérique.") from exc
+        if not isfinite(result_value):
+            raise ValueError("La valeur mesurée doit être un nombre fini.")
+    else:
+        result_value = None
+
+    test_group = str(data.get("test_group") or "").strip()
+    test_name = str(data.get("test_name") or "").strip()
+    if not test_group or not test_name:
+        raise ValueError("La famille et le paramètre d'analyse sont obligatoires.")
+
+    payload = {
+        "id": str(uuid4()),
+        "batch_id": str(lot["id"]) if lot else None,
+        "batch_code": batch_code,
+        "product_name": product_name,
+        "test_group": test_group,
+        "test_name": test_name,
+        "result_type": result_type,
+        "result_value": result_value,
+        "unit": str(data.get("unit") or ""),
+        "qualitative_result": str(data.get("qualitative_result") or ""),
+        "laboratory_name": str(data.get("laboratory_name") or data.get("laboratory") or ""),
+        "analyst_name": str(data.get("analyst_name") or data.get("analyst") or ""),
+        "sample_reference": str(data.get("sample_reference") or ""),
+        "sampling_date": _date_value(data.get("sampling_date")),
+        "analysis_date": _date_value(data.get("analysis_date")),
+        "method_name": str(data.get("method_name") or ""),
+        "method_reference": str(data.get("method_reference") or ""),
+        "detection_limit": str(data.get("detection_limit") or ""),
+        "quantification_limit": str(data.get("quantification_limit") or ""),
+        "measurement_uncertainty": str(data.get("measurement_uncertainty") or ""),
+        "reference_source": str(data.get("reference_source") or ""),
+        "reference_clause": str(data.get("reference_clause") or ""),
+        "interpretation_status": str(data.get("interpretation_status") or "À examiner"),
+        "comments": str(data.get("comments") or ""),
+    }
+
+    result = get_supabase_client().table(TABLE_LAB).insert(payload).execute()
+    return _first_row(result, payload)
+
+
 def test_supabase_connection() -> dict:
     """Read-only check of the five verified tables and their real key columns.
 
@@ -380,142 +529,3 @@ def test_supabase_connection() -> dict:
         "tables_checked": checked_tables,
         "tables_count": len(checked_tables),
     }
-
-def get_lab_results(limit: int = 500) -> list[dict]:
-    """Read laboratory results from Supabase without modifying records."""
-    result = (
-        get_supabase_client()
-        .table(TABLE_LAB)
-        .select("*")
-        .order("created_at", desc=True)
-        .limit(max(1, int(limit)))
-        .execute()
-    )
-    return result.data or []
-
-
-def save_lab_result(item: dict) -> dict:
-    """Insert one laboratory result and link only to an exact existing lot."""
-    if not isinstance(item, dict):
-        raise TypeError("Le résultat de laboratoire doit être un dictionnaire.")
-
-    data = _clean_record(item)
-
-    # Resolve the lot using its exact UUID or exact batch_code.
-    raw_batch_id = str(
-        data.get("batch_id") or data.get("traceability_batch_id") or ""
-    ).strip()
-    batch_code = str(data.get("batch_code") or "").strip()
-
-    client = get_supabase_client()
-    lot = None
-
-    if raw_batch_id:
-        try:
-            UUID(raw_batch_id)
-            rows = (
-                client.table(TABLE_TRACEABILITY)
-                .select("id,batch_code,product_name")
-                .eq("id", raw_batch_id)
-                .limit(1)
-                .execute()
-                .data or []
-            )
-        except (ValueError, TypeError, AttributeError):
-            rows = (
-                client.table(TABLE_TRACEABILITY)
-                .select("id,batch_code,product_name")
-                .eq("batch_code", raw_batch_id)
-                .limit(1)
-                .execute()
-                .data or []
-            )
-        lot = rows[0] if rows else None
-
-    if lot is None and batch_code:
-        rows = (
-            client.table(TABLE_TRACEABILITY)
-            .select("id,batch_code,product_name")
-            .eq("batch_code", batch_code)
-            .limit(1)
-            .execute()
-            .data or []
-        )
-        lot = rows[0] if rows else None
-
-    if lot:
-        batch_id = str(lot["id"])
-        batch_code = str(lot.get("batch_code") or "")
-        product_name = str(
-            data.get("product_name") or lot.get("product_name") or ""
-        ).strip()
-    else:
-        batch_id = None
-        product_name = str(data.get("product_name") or "").strip()
-
-    if not batch_code:
-        raise ValueError(
-            "Le code du lot est obligatoire. Sélectionnez un lot existant "
-            "ou saisissez un batch_code valide."
-        )
-
-    if not product_name:
-        raise ValueError("Le nom du produit est obligatoire.")
-
-    result_type = str(data.get("result_type") or "").strip()
-    allowed_types = {
-        "Quantitatif",
-        "Qualitatif",
-        "Présence / Absence",
-        "Non testé",
-    }
-    if result_type not in allowed_types:
-        raise ValueError("Type de résultat invalide.")
-
-    result_value = data.get("result_value")
-
-    if result_type == "Quantitatif":
-        if result_value is None:
-            raise ValueError("Une valeur mesurée est obligatoire.")
-        try:
-            result_value = float(result_value)
-        except (TypeError, ValueError):
-            raise ValueError("La valeur mesurée doit être numérique.")
-
-    elif result_type == "Non testé":
-        result_value = None
-
-    payload = {
-        "id": str(uuid4()),
-        "batch_id": batch_id,
-        "batch_code": batch_code,
-        "product_name": product_name,
-        "test_group": str(data.get("test_group") or "").strip(),
-        "test_name": str(data.get("test_name") or "").strip(),
-        "result_type": result_type,
-        "result_value": result_value,
-        "unit": str(data.get("unit") or ""),
-        "qualitative_result": str(data.get("qualitative_result") or ""),
-        "laboratory_name": str(data.get("laboratory_name") or ""),
-        "analyst_name": str(data.get("analyst_name") or ""),
-        "sample_reference": str(data.get("sample_reference") or ""),
-        "sampling_date": data.get("sampling_date"),
-        "analysis_date": data.get("analysis_date"),
-        "method_name": str(data.get("method_name") or ""),
-        "method_reference": str(data.get("method_reference") or ""),
-        "detection_limit": str(data.get("detection_limit") or ""),
-        "quantification_limit": str(data.get("quantification_limit") or ""),
-        "measurement_uncertainty": str(data.get("measurement_uncertainty") or ""),
-        "reference_source": str(data.get("reference_source") or ""),
-        "reference_clause": str(data.get("reference_clause") or ""),
-        "interpretation_status": str(
-            data.get("interpretation_status") or "À examiner"
-        ),
-        "comments": str(data.get("comments") or ""),
-    }
-
-    if not payload["test_group"] or not payload["test_name"]:
-        raise ValueError("La famille et le paramètre d'analyse sont obligatoires.")
-
-    result = client.table(TABLE_LAB).insert(payload).execute()
-    return _first_row(result, payload)
