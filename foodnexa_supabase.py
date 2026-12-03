@@ -380,3 +380,142 @@ def test_supabase_connection() -> dict:
         "tables_checked": checked_tables,
         "tables_count": len(checked_tables),
     }
+
+def get_lab_results(limit: int = 500) -> list[dict]:
+    """Read laboratory results from Supabase without modifying records."""
+    result = (
+        get_supabase_client()
+        .table(TABLE_LAB)
+        .select("*")
+        .order("created_at", desc=True)
+        .limit(max(1, int(limit)))
+        .execute()
+    )
+    return result.data or []
+
+
+def save_lab_result(item: dict) -> dict:
+    """Insert one laboratory result and link only to an exact existing lot."""
+    if not isinstance(item, dict):
+        raise TypeError("Le résultat de laboratoire doit être un dictionnaire.")
+
+    data = _clean_record(item)
+
+    # Resolve the lot using its exact UUID or exact batch_code.
+    raw_batch_id = str(
+        data.get("batch_id") or data.get("traceability_batch_id") or ""
+    ).strip()
+    batch_code = str(data.get("batch_code") or "").strip()
+
+    client = get_supabase_client()
+    lot = None
+
+    if raw_batch_id:
+        try:
+            UUID(raw_batch_id)
+            rows = (
+                client.table(TABLE_TRACEABILITY)
+                .select("id,batch_code,product_name")
+                .eq("id", raw_batch_id)
+                .limit(1)
+                .execute()
+                .data or []
+            )
+        except (ValueError, TypeError, AttributeError):
+            rows = (
+                client.table(TABLE_TRACEABILITY)
+                .select("id,batch_code,product_name")
+                .eq("batch_code", raw_batch_id)
+                .limit(1)
+                .execute()
+                .data or []
+            )
+        lot = rows[0] if rows else None
+
+    if lot is None and batch_code:
+        rows = (
+            client.table(TABLE_TRACEABILITY)
+            .select("id,batch_code,product_name")
+            .eq("batch_code", batch_code)
+            .limit(1)
+            .execute()
+            .data or []
+        )
+        lot = rows[0] if rows else None
+
+    if lot:
+        batch_id = str(lot["id"])
+        batch_code = str(lot.get("batch_code") or "")
+        product_name = str(
+            data.get("product_name") or lot.get("product_name") or ""
+        ).strip()
+    else:
+        batch_id = None
+        product_name = str(data.get("product_name") or "").strip()
+
+    if not batch_code:
+        raise ValueError(
+            "Le code du lot est obligatoire. Sélectionnez un lot existant "
+            "ou saisissez un batch_code valide."
+        )
+
+    if not product_name:
+        raise ValueError("Le nom du produit est obligatoire.")
+
+    result_type = str(data.get("result_type") or "").strip()
+    allowed_types = {
+        "Quantitatif",
+        "Qualitatif",
+        "Présence / Absence",
+        "Non testé",
+    }
+    if result_type not in allowed_types:
+        raise ValueError("Type de résultat invalide.")
+
+    result_value = data.get("result_value")
+
+    if result_type == "Quantitatif":
+        if result_value is None:
+            raise ValueError("Une valeur mesurée est obligatoire.")
+        try:
+            result_value = float(result_value)
+        except (TypeError, ValueError):
+            raise ValueError("La valeur mesurée doit être numérique.")
+
+    elif result_type == "Non testé":
+        result_value = None
+
+    payload = {
+        "id": str(uuid4()),
+        "batch_id": batch_id,
+        "batch_code": batch_code,
+        "product_name": product_name,
+        "test_group": str(data.get("test_group") or "").strip(),
+        "test_name": str(data.get("test_name") or "").strip(),
+        "result_type": result_type,
+        "result_value": result_value,
+        "unit": str(data.get("unit") or ""),
+        "qualitative_result": str(data.get("qualitative_result") or ""),
+        "laboratory_name": str(data.get("laboratory_name") or ""),
+        "analyst_name": str(data.get("analyst_name") or ""),
+        "sample_reference": str(data.get("sample_reference") or ""),
+        "sampling_date": data.get("sampling_date"),
+        "analysis_date": data.get("analysis_date"),
+        "method_name": str(data.get("method_name") or ""),
+        "method_reference": str(data.get("method_reference") or ""),
+        "detection_limit": str(data.get("detection_limit") or ""),
+        "quantification_limit": str(data.get("quantification_limit") or ""),
+        "measurement_uncertainty": str(data.get("measurement_uncertainty") or ""),
+        "reference_source": str(data.get("reference_source") or ""),
+        "reference_clause": str(data.get("reference_clause") or ""),
+        "interpretation_status": str(
+            data.get("interpretation_status") or "À examiner"
+        ),
+        "comments": str(data.get("comments") or ""),
+    }
+
+    if not payload["test_group"] or not payload["test_name"]:
+        raise ValueError("La famille et le paramètre d'analyse sont obligatoires.")
+
+    result = client.table(TABLE_LAB).insert(payload).execute()
+    return _first_row(result, payload)
