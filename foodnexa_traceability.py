@@ -1,4 +1,4 @@
-"""FOODNEXA Batch Traceability V24.
+"""FOODNEXA Batch Traceability V25.
 
 Operational lot register and traceability event log.
 This module records information supplied by users; it does not certify
@@ -61,6 +61,13 @@ def _normalize(row: dict[str, Any]) -> dict[str, Any]:
         item["product_profile_id"] = str(profile_id).strip()
 
     item["events"] = _safe_events(item.get("events"))
+
+    # Separate display/archive state from the operational current_status.
+    archived_value = item.get("is_archived", False)
+    if isinstance(archived_value, str):
+        item["is_archived"] = archived_value.strip().casefold() in {"true", "1", "yes", "oui"}
+    else:
+        item["is_archived"] = bool(archived_value)
 
     text_fields = (
         "batch_code", "product_name", "product_category",
@@ -262,6 +269,7 @@ def _batch_frame(rows: list[dict[str, Any]]) -> pd.DataFrame:
         "Expiration": x.get("expiry_date") or "",
         "Statut": x.get("current_status", ""),
         "Événements": len(x.get("events", [])),
+        "Archivé": "Oui" if x.get("is_archived", False) else "Non",
     } for x in rows])
 
 
@@ -281,7 +289,10 @@ def _valid_temperature(value: str, label: str = "La température") -> float | No
 def render_traceability() -> None:
     from foodnexa_product_library import load_profiles
 
-    batches, storage_mode, storage_error = load_batches()
+    all_batches, storage_mode, storage_error = load_batches()
+    # Active register by default. Archived rows remain available in their own tab.
+    batches = [row for row in all_batches if not row.get("is_archived", False)]
+    archived_batches = [row for row in all_batches if row.get("is_archived", False)]
     profiles, profile_storage_mode, profile_storage_error = load_profiles()
 
     st.title("🔗 Batch Traceability")
@@ -292,7 +303,7 @@ def render_traceability() -> None:
         "pas à lui seul une procédure de rappel validée ni une preuve de conformité réglementaire."
     )
 
-    total_events = sum(len(x.get("events", [])) for x in batches)
+    total_events = sum(len(x.get("events", [])) for x in all_batches)
     blocked = sum(x.get("current_status") == "Bloqué / quarantaine" for x in batches)
     suppliers = len({
         str(x.get("supplier_name", "")).strip().lower()
@@ -301,9 +312,9 @@ def render_traceability() -> None:
     })
 
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric("Lots enregistrés", len(batches))
-    k2.metric("Fournisseurs", suppliers)
-    k3.metric("Événements", total_events)
+    k1.metric("Lots visibles", len(batches))
+    k2.metric("Lots archivés", len(archived_batches))
+    k3.metric("Événements conservés", total_events)
     k4.metric("Lots bloqués", blocked)
 
     st.caption(f"Stockage : **{storage_mode}**")
@@ -314,9 +325,9 @@ def render_traceability() -> None:
             "Vérifiez les Secrets, les permissions et le schéma de la table."
         )
 
-    tab_overview, tab_new, tab_detail, tab_dossier, tab_search = st.tabs([
+    tab_overview, tab_new, tab_detail, tab_dossier, tab_search, tab_archive = st.tabs([
         "Vue d'ensemble", "Enregistrer un lot", "Détail & événements",
-        "Dossier scientifique", "Recherche / traçabilité",
+        "Dossier scientifique", "Recherche / traçabilité", "Corbeille / archivés",
     ])
 
     with tab_overview:
@@ -376,7 +387,7 @@ def render_traceability() -> None:
             )
 
         else:
-            with st.form("fnx_trace_new_batch_v24", clear_on_submit=True):
+            with st.form("fnx_trace_new_batch_v25", clear_on_submit=True):
                 selected_profile = st.selectbox(
                     "Profil produit obligatoire *",
                     options=list(profile_labels.keys()),
@@ -442,9 +453,9 @@ def render_traceability() -> None:
                     elif any(
                         str(row.get("batch_code", "")).strip().casefold()
                         == batch_code.strip().casefold()
-                        for row in batches
+                        for row in all_batches
                     ):
-                        st.error("Ce code lot FOODNEXA existe déjà. Utilisez un code unique.")
+                        st.error("Ce code lot FOODNEXA existe déjà, y compris dans les lots archivés. Utilisez un code unique.")
 
                     else:
                         profile = next(
@@ -587,6 +598,49 @@ def render_traceability() -> None:
             b.write(f"**Expiration :** {item.get('expiry_date') or '—'}")
             c.write(f"**Destination :** {item.get('destination') or '—'}")
 
+            st.divider()
+            st.markdown("##### Supprimer ce lot de la liste active")
+            st.warning(
+                "Cette action archive le lot : il disparaît de la liste active, "
+                "mais le lot, ses analyses, ses résultats laboratoire et ses liens "
+                "restent conservés dans Supabase. Vous pourrez le restaurer depuis "
+                "l'onglet Corbeille / archivés."
+            )
+            confirm_archive = st.checkbox(
+                f"Je confirme l'archivage du lot {item.get('batch_code', '')}",
+                key=f"fnx_confirm_archive_{item['id']}",
+            )
+            if st.button(
+                "🗑️ Supprimer de la liste active",
+                key=f"fnx_archive_batch_{item['id']}",
+                type="secondary",
+                disabled=not confirm_archive,
+                use_container_width=True,
+            ):
+                archived_item = dict(item)
+                archived_item["is_archived"] = True
+                archived_item["events"] = _safe_events(item.get("events")) + [{
+                    "event_id": str(uuid.uuid4()),
+                    "event_type": "Autre",
+                    "event_date": _now(),
+                    "location": "FOODNEXA",
+                    "actor": "Utilisateur FOODNEXA",
+                    "notes": "Lot archivé depuis l'interface. Aucune donnée liée supprimée.",
+                }]
+                ok, backend, error = save_batch(archived_item)
+                if ok and backend == "Supabase":
+                    st.success("Lot archivé dans Supabase. Les données liées sont conservées.")
+                    st.rerun()
+                elif ok:
+                    st.error(
+                        "Archivage effectué uniquement dans le JSON local, pas dans Supabase. "
+                        "Vérifiez la migration SQL et la connexion avant de considérer l'action terminée."
+                    )
+                    if error:
+                        st.caption(error)
+                else:
+                    st.error(f"Archivage impossible : {error}")
+
             st.markdown("##### Historique chronologique")
             events = sorted(
                 item.get("events", []),
@@ -607,7 +661,7 @@ def render_traceability() -> None:
             else:
                 st.caption("Aucun événement supplémentaire.")
 
-            with st.form("fnx_trace_add_event_v24"):
+            with st.form("fnx_trace_add_event_v25"):
                 st.markdown("##### Ajouter un événement")
                 e1, e2 = st.columns(2)
                 event_type = e1.selectbox("Type d'événement", EVENT_TYPES)
@@ -870,8 +924,60 @@ def render_traceability() -> None:
         else:
             st.info("Aucun lot correspondant aux filtres.")
 
+    with tab_archive:
+        st.subheader("Lots archivés — restauration possible")
+        st.caption(
+            "Les lots archivés sont masqués du registre actif. Ils ne sont pas supprimés "
+            "de Supabase et leurs évaluations, résultats et observations restent conservés."
+        )
+        if archived_batches:
+            st.dataframe(_batch_frame(archived_batches), use_container_width=True, hide_index=True)
+            archived_ids = [row["id"] for row in archived_batches]
+            restore_id = st.selectbox(
+                "Choisir un lot à restaurer",
+                archived_ids,
+                format_func=lambda value: next(
+                    (f"{row.get('batch_code')} — {row.get('product_name')}"
+                     for row in archived_batches if row["id"] == value), value
+                ),
+                key="fnx_restore_batch_id",
+            )
+            restore_row = next(row for row in archived_batches if row["id"] == restore_id)
+            confirm_restore = st.checkbox(
+                f"Je confirme la restauration du lot {restore_row.get('batch_code', '')}",
+                key=f"fnx_confirm_restore_{restore_id}",
+            )
+            if st.button(
+                "Restaurer dans la liste active",
+                key=f"fnx_restore_batch_{restore_id}",
+                disabled=not confirm_restore,
+                use_container_width=True,
+            ):
+                restored_item = dict(restore_row)
+                restored_item["is_archived"] = False
+                restored_item["events"] = _safe_events(restore_row.get("events")) + [{
+                    "event_id": str(uuid.uuid4()),
+                    "event_type": "Autre",
+                    "event_date": _now(),
+                    "location": "FOODNEXA",
+                    "actor": "Utilisateur FOODNEXA",
+                    "notes": "Lot restauré dans la liste active.",
+                }]
+                ok, backend, error = save_batch(restored_item)
+                if ok and backend == "Supabase":
+                    st.success("Lot restauré dans Supabase.")
+                    st.rerun()
+                elif ok:
+                    st.error("Restauration locale uniquement : Supabase n'a pas été mis à jour.")
+                    if error:
+                        st.caption(error)
+                else:
+                    st.error(f"Restauration impossible : {error}")
+        else:
+            st.info("Aucun lot archivé pour le moment.")
+
     st.divider()
     st.caption(
-        "FOODNEXA V24 — Traçabilité opérationnelle. "
+        "FOODNEXA V25 — Traçabilité opérationnelle avec archivage réversible. "
         "La qualité des données dépend des informations et justificatifs saisis par les utilisateurs."
     )
