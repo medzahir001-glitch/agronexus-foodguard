@@ -236,6 +236,42 @@ def generate_recommendations(factors: dict) -> list[str]:
     return recommendations
 
 
+def generate_critical_factor_alerts(factors: dict) -> list[dict]:
+    """Build independent alerts from available factors already classified Élevé.
+
+    This function does not change factor scores, global score, thresholds, or
+    risk classification. Missing factors are deliberately excluded.
+    """
+    factor_names = {
+        "temperature": "Température",
+        "storage_duration": "Durée de stockage",
+        "ph": "pH",
+        "cold_chain": "Chaîne du froid",
+        "hygiene": "Hygiène",
+        "pasteurization": "Pasteurisation",
+    }
+    alerts: list[dict] = []
+    for factor_key, factor in factors.items():
+        if not isinstance(factor, dict):
+            continue
+        if factor.get("data_available") is not True:
+            continue
+        if factor.get("level") != "Élevé":
+            continue
+        if factor.get("score") is None:
+            continue
+        alerts.append({
+            "factor_key": factor_key,
+            "factor_name": factor_names.get(factor_key, factor_key),
+            "level": factor.get("level"),
+            "score": factor.get("score"),
+            "maximum_score": factor.get("maximum_score"),
+            "reason": factor.get("reason") or "Signal élevé détecté par la règle actuelle.",
+            "evidence_type": factor.get("evidence_type", "user_input"),
+        })
+    return alerts
+
+
 def assess_dairy_food_safety_risk(
     temperature=None,
     storage_days=None,
@@ -331,6 +367,7 @@ def assess_dairy_food_safety_risk(
         )
 
     recommendations = generate_recommendations(factors)
+    critical_factor_alerts = generate_critical_factor_alerts(factors)
 
     return {
         "status": "SUCCESS",
@@ -350,6 +387,7 @@ def assess_dairy_food_safety_risk(
         "available_factors": available_count,
         "total_factors": total_count,
         "factors": factors,
+        "critical_factor_alerts": critical_factor_alerts,
         "reasons": reasons,
         "signal_summary": signal_summary,
         "recommendations": recommendations,
