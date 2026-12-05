@@ -1590,44 +1590,11 @@ elif page == "🔬 Nouvelle analyse":
             elif report["risk_level"] == "Modéré":
                 st.warning("🟠 Signal de risque modéré — vérification complémentaire recommandée.")
             else:
-                st.info(
-                    "🟢 Le score global est classé Faible selon les règles expérimentales. "
-                    "Cela ne prouve pas l'absence de signaux individuels ni la sécurité du lot."
-                )
+                st.success("🟢 Aucun signal de risque détecté par les règles de ce prototype.")
         else:
             st.warning(
                 f"Analyse incomplète : {report.get('available_factors', 0)}/6 facteurs renseignés. "
                 "Aucun score global ni niveau Faible/Modéré/Élevé n'est attribué avant de compléter les données."
-            )
-
-        critical_alerts = report.get("critical_factor_alerts", [])
-        st.subheader("🚨 Critical Factor Alerts")
-        if critical_alerts:
-            st.caption(
-                "Alertes indépendantes du score global : seuls les facteurs renseignés "
-                "et classés « Élevé » sont affichés."
-            )
-            for alert in critical_alerts:
-                score = alert.get("score")
-                maximum = alert.get("maximum_score")
-                score_text = (
-                    f"{score}/{maximum}" if score is not None and maximum is not None
-                    else str(score) if score is not None else "Non renseigné"
-                )
-                st.error(
-                    f"**{alert.get('factor_name', alert.get('factor_key', 'Facteur'))} "
-                    f"— {alert.get('level', 'Élevé')} — {score_text}**\n\n"
-                    f"{alert.get('reason', 'Signal élevé détecté.')}"
-                )
-                st.caption(
-                    "Signal fondé sur les données saisies ("
-                    f"{alert.get('evidence_type', 'user_input')}). "
-                    "Il ne constitue pas une confirmation analytique ou microbiologique."
-                )
-        else:
-            st.success(
-                "Aucun facteur renseigné n'est classé « Élevé » par les règles actuelles. "
-                "Cela ne constitue pas une preuve de sécurité ou de conformité du lot."
             )
 
         factor_names = {
@@ -1783,15 +1750,28 @@ elif page == "🧪 Research Data":
     except Exception as trace_error:
         traceability_batches, traceability_storage, traceability_error = [], "Non disponible", trace_error
 
+    # Only active lots may be linked to a new scientific observation.
+    # Archived lots remain in historical records and analytics, but are not
+    # offered as new operational selections.
+    active_traceability_batches = [
+        _batch for _batch in traceability_batches
+        if not bool(_batch.get("is_archived", False))
+    ]
+
     traceability_options = {"": "Aucun lot lié"}
     if traceability_storage == "Supabase":
-        for _batch in traceability_batches:
+        for _batch in active_traceability_batches:
             _batch_id = str(_batch.get("id", "")).strip()
             if _batch_id:
                 traceability_options[_batch_id] = (
                     f"{_batch.get('batch_code', 'Lot')} — {_batch.get('product_name', '')}"
                 )
-    elif traceability_batches:
+        if not active_traceability_batches:
+            st.info(
+                "Aucun lot actif disponible. Les lots archivés sont conservés "
+                "dans l'historique et ne peuvent pas être liés à une nouvelle observation."
+            )
+    elif active_traceability_batches:
         st.caption(
             "Les lots disponibles proviennent du stockage local. Le lien relationnel "
             "vers Supabase sera activé lorsque les lots seront accessibles depuis Supabase."
