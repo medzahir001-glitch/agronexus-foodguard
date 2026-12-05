@@ -1590,7 +1590,10 @@ elif page == "🔬 Nouvelle analyse":
             elif report["risk_level"] == "Modéré":
                 st.warning("🟠 Signal de risque modéré — vérification complémentaire recommandée.")
             else:
-                st.success("🟢 Aucun signal de risque détecté par les règles de ce prototype.")
+                st.success(
+                    "🟢 Le score global est Faible selon les règles expérimentales. "
+                    "Consultez aussi les alertes individuelles par facteur ci-dessous."
+                )
         else:
             st.warning(
                 f"Analyse incomplète : {report.get('available_factors', 0)}/6 facteurs renseignés. "
@@ -1605,6 +1608,47 @@ elif page == "🔬 Nouvelle analyse":
             "hygiene": "Hygiène",
             "pasteurization": "Pasteurisation",
         }
+        # Individual high-level factor alerts are displayed separately from
+        # the aggregate score so that one important signal is not hidden by
+        # a low global score.
+        critical_factor_alerts = []
+        for name, factor in report["factors"].items():
+            if factor.get("data_available") and factor.get("level") == "Élevé":
+                score = factor.get("score")
+                max_score = factor.get("maximum_score")
+                critical_factor_alerts.append(
+                    {
+                        "Facteur": factor_names.get(name, name),
+                        "Score du facteur": (
+                            f"{score}/{max_score}" if max_score is not None else score
+                        ),
+                        "Explication": factor.get("reason") or "Signal élevé détecté.",
+                        "Type de preuve": (
+                            "Donnée déclarée par l’utilisateur"
+                            if factor.get("evidence_type") == "user_input"
+                            else factor.get("evidence_type") or "Non précisé"
+                        ),
+                    }
+                )
+
+        st.subheader("🚨 Critical Factor Alerts")
+        st.caption(
+            "Alertes individuelles issues des données renseignées. "
+            "Elles ne constituent pas, à elles seules, une confirmation par analyse de laboratoire."
+        )
+        if critical_factor_alerts:
+            for alert in critical_factor_alerts:
+                st.error(
+                    f"**{alert['Facteur']} — {alert['Score du facteur']}**\n\n"
+                    f"{alert['Explication']}\n\n"
+                    f"Type de preuve : {alert['Type de preuve']}"
+                )
+        else:
+            st.info(
+                "Aucun facteur individuel classé « Élevé » parmi les données renseignées. "
+                "Cela ne signifie pas que le lot est exempt de risque."
+            )
+
         factor_data = [
             {
                 "Facteur": factor_names.get(name, name),
