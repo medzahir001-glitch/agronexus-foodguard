@@ -1,8 +1,8 @@
 
 """
-FOODNEXA Research Analytics V5
+FOODNEXA Research Analytics V6
+Compact Donut Charts
 Read-only multi-table analytics.
-Circular Donut charts.
 No database writes, updates, or deletes.
 """
 
@@ -25,9 +25,9 @@ TABLES = {
 }
 
 
-# ---------------------------------------------------------
+# =========================================================
 # 1. SUPABASE DATA
-# ---------------------------------------------------------
+# =========================================================
 
 def _fetch(table: str, limit: int = 5000) -> pd.DataFrame:
     result = (
@@ -52,6 +52,7 @@ def _text_series(df: pd.DataFrame, column: str) -> pd.Series:
 
 def _valid_text(value) -> bool:
     text = str(value).strip()
+
     return text.casefold() not in {
         "",
         "none",
@@ -60,9 +61,9 @@ def _valid_text(value) -> bool:
     }
 
 
-# ---------------------------------------------------------
+# =========================================================
 # 2. LOT FILTERING
-# ---------------------------------------------------------
+# =========================================================
 
 def _filter_by_lot(
     df: pd.DataFrame,
@@ -77,7 +78,7 @@ def _filter_by_lot(
     if df.empty:
         return df.copy()
 
-    # Risk assessments: batch_id stores the batch_code.
+    # Risk assessments use batch_code as text.
     if table_type == "risks":
 
         if "batch_id" not in df.columns:
@@ -88,7 +89,7 @@ def _filter_by_lot(
             == selected_batch.casefold()
         ].copy()
 
-    # Laboratory results: batch_id stores the traceability UUID.
+    # Laboratory results use traceability UUID.
     if table_type == "labs":
 
         if "batch_id" not in df.columns or not lot_id:
@@ -99,7 +100,7 @@ def _filter_by_lot(
             == lot_id.casefold()
         ].copy()
 
-    # Scientific observations: traceability_batch_id stores UUID.
+    # Scientific observations use traceability_batch_id.
     if table_type == "research":
 
         if "traceability_batch_id" not in df.columns or not lot_id:
@@ -113,7 +114,7 @@ def _filter_by_lot(
             == lot_id.casefold()
         ].copy()
 
-    # Traceability: batch_code.
+    # Traceability uses batch_code.
     if table_type == "lots":
 
         if "batch_code" not in df.columns:
@@ -127,16 +128,16 @@ def _filter_by_lot(
     return df.iloc[0:0].copy()
 
 
-# ---------------------------------------------------------
-# 3. DONUT CHART COMPONENT
-# ---------------------------------------------------------
+# =========================================================
+# 3. COMPACT DONUT CHART
+# =========================================================
 
 def show_donut_chart(
     df: pd.DataFrame,
     names: str,
     values: str,
     title: str,
-    height: int = 330,
+    height: int = 210,
 ) -> None:
 
     if df.empty:
@@ -144,7 +145,7 @@ def show_donut_chart(
         return
 
     if names not in df.columns or values not in df.columns:
-        st.info("Les colonnes nécessaires à ce graphique sont indisponibles.")
+        st.info("Les colonnes nécessaires sont indisponibles.")
         return
 
     chart_data = df[[names, values]].copy()
@@ -155,11 +156,10 @@ def show_donut_chart(
     )
 
     chart_data = chart_data.dropna(subset=[values])
-
     chart_data = chart_data[chart_data[values] > 0]
 
     if chart_data.empty:
-        st.info("Aucune valeur positive disponible pour ce graphique.")
+        st.info("Aucune valeur disponible pour ce graphique.")
         return
 
     total = chart_data[values].sum()
@@ -168,18 +168,17 @@ def show_donut_chart(
         chart_data,
         names=names,
         values=values,
-        hole=0.58,
-        title=title,
+        hole=0.68,
     )
 
     fig.update_traces(
         textposition="inside",
-        textinfo="label+percent",
-        insidetextorientation="auto",
+        textinfo="percent",
+        insidetextorientation="horizontal",
         marker=dict(
             line=dict(
                 color="white",
-                width=2,
+                width=1,
             )
         ),
         hovertemplate=(
@@ -188,31 +187,41 @@ def show_donut_chart(
             "Pourcentage : %{percent}"
             "<extra></extra>"
         ),
+        textfont=dict(size=10),
     )
 
     fig.update_layout(
         height=height,
         margin=dict(
-            t=55,
-            b=15,
-            l=15,
-            r=15,
+            t=35,
+            b=5,
+            l=5,
+            r=5,
         ),
-        legend_title_text="",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="rgba(0,0,0,0)",
+        showlegend=True,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=-0.12,
+            xanchor="center",
+            x=0.5,
+            font=dict(size=9),
+        ),
         title=dict(
+            text=title,
             x=0.02,
             xanchor="left",
-            font=dict(size=16),
+            font=dict(size=12),
         ),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         annotations=[
             dict(
-                text=f"<b>{total:g}</b><br><sup>Total</sup>",
+                text=f"<b>{total:g}</b>",
                 x=0.5,
                 y=0.5,
                 showarrow=False,
-                font=dict(size=18),
+                font=dict(size=14),
             )
         ],
     )
@@ -227,9 +236,9 @@ def show_donut_chart(
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # 4. CSV EXPORT
-# ---------------------------------------------------------
+# =========================================================
 
 def _safe_download(
     df: pd.DataFrame,
@@ -262,9 +271,9 @@ def _safe_download(
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # 5. DATA COMPLETENESS
-# ---------------------------------------------------------
+# =========================================================
 
 def _display_completeness(risks: pd.DataFrame) -> None:
 
@@ -282,7 +291,7 @@ def _display_completeness(risks: pd.DataFrame) -> None:
 
     average = float(values.mean())
 
-    # Supports storage as 0-1 or 0-100.
+    # Support both 0-1 and 0-100 storage formats.
     if 0 <= average <= 1:
         average *= 100
 
@@ -292,13 +301,13 @@ def _display_completeness(risks: pd.DataFrame) -> None:
     )
 
 
-# ---------------------------------------------------------
+# =========================================================
 # 6. MAIN RESEARCH ANALYTICS PAGE
-# ---------------------------------------------------------
+# =========================================================
 
 def render_research_analytics() -> None:
 
-    st.title("📊 FOODNEXA Research Analytics V5")
+    st.title("📊 FOODNEXA Research Analytics V6")
 
     st.caption(
         "Analyse exploratoire multi-tables : traçabilité, "
@@ -443,6 +452,7 @@ def render_research_analytics() -> None:
         "Domaine",
         "Enregistrements",
         "Répartition des enregistrements",
+        height=210,
     )
 
     st.dataframe(
@@ -488,6 +498,7 @@ def render_research_analytics() -> None:
                 "Statut",
                 "Nombre",
                 "Répartition des statuts d'analyse",
+                height=210,
             )
 
         if "risk_level" in risks_f.columns:
@@ -517,6 +528,7 @@ def render_research_analytics() -> None:
                     "Niveau",
                     "Nombre",
                     "Distribution des niveaux de risque attribués",
+                    height=210,
                 )
 
             else:
