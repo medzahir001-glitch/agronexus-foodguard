@@ -1,16 +1,21 @@
 
 """
-FOODNEXA Research Analytics V4
-Read-only analytics with schema-aware batch filtering.
+FOODNEXA Research Analytics V5
+Read-only multi-table analytics.
+Circular Donut charts.
 No database writes, updates, or deletes.
 """
+
 from __future__ import annotations
 
 import json
+
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 
 from foodnexa_supabase import get_supabase_client
+
 
 TABLES = {
     "Lots / Traçabilité": "foodnexa_traceability_batches",
@@ -20,6 +25,10 @@ TABLES = {
 }
 
 
+# ---------------------------------------------------------
+# 1. SUPABASE DATA
+# ---------------------------------------------------------
+
 def _fetch(table: str, limit: int = 5000) -> pd.DataFrame:
     result = (
         get_supabase_client()
@@ -28,6 +37,7 @@ def _fetch(table: str, limit: int = 5000) -> pd.DataFrame:
         .limit(limit)
         .execute()
     )
+
     return pd.DataFrame(result.data or [])
 
 
@@ -42,8 +52,17 @@ def _text_series(df: pd.DataFrame, column: str) -> pd.Series:
 
 def _valid_text(value) -> bool:
     text = str(value).strip()
-    return text.casefold() not in {"", "none", "nan", "null"}
+    return text.casefold() not in {
+        "",
+        "none",
+        "nan",
+        "null",
+    }
 
+
+# ---------------------------------------------------------
+# 2. LOT FILTERING
+# ---------------------------------------------------------
 
 def _filter_by_lot(
     df: pd.DataFrame,
@@ -51,7 +70,6 @@ def _filter_by_lot(
     table_type: str,
     lot_id: str | None = None,
 ) -> pd.DataFrame:
-    """Filter each table using its actual relationship to traceability lots."""
 
     if selected_batch == "Tous les lots":
         return df.copy()
@@ -59,8 +77,9 @@ def _filter_by_lot(
     if df.empty:
         return df.copy()
 
-    # Risk assessments use batch_code as a text reference.
+    # Risk assessments: batch_id stores the batch_code.
     if table_type == "risks":
+
         if "batch_id" not in df.columns:
             return df.iloc[0:0].copy()
 
@@ -69,8 +88,9 @@ def _filter_by_lot(
             == selected_batch.casefold()
         ].copy()
 
-    # Laboratory results use the UUID of the traceability batch.
+    # Laboratory results: batch_id stores the traceability UUID.
     if table_type == "labs":
+
         if "batch_id" not in df.columns or not lot_id:
             return df.iloc[0:0].copy()
 
@@ -79,18 +99,23 @@ def _filter_by_lot(
             == lot_id.casefold()
         ].copy()
 
-    # Scientific observations use traceability_batch_id (UUID).
+    # Scientific observations: traceability_batch_id stores UUID.
     if table_type == "research":
+
         if "traceability_batch_id" not in df.columns or not lot_id:
             return df.iloc[0:0].copy()
 
         return df[
-            _text_series(df, "traceability_batch_id").str.casefold()
+            _text_series(
+                df,
+                "traceability_batch_id"
+            ).str.casefold()
             == lot_id.casefold()
         ].copy()
 
-    # Traceability table uses batch_code.
+    # Traceability: batch_code.
     if table_type == "lots":
+
         if "batch_code" not in df.columns:
             return df.iloc[0:0].copy()
 
@@ -102,11 +127,116 @@ def _filter_by_lot(
     return df.iloc[0:0].copy()
 
 
+# ---------------------------------------------------------
+# 3. DONUT CHART COMPONENT
+# ---------------------------------------------------------
+
+def show_donut_chart(
+    df: pd.DataFrame,
+    names: str,
+    values: str,
+    title: str,
+    height: int = 330,
+) -> None:
+
+    if df.empty:
+        st.info("Aucune donnée disponible pour ce graphique.")
+        return
+
+    if names not in df.columns or values not in df.columns:
+        st.info("Les colonnes nécessaires à ce graphique sont indisponibles.")
+        return
+
+    chart_data = df[[names, values]].copy()
+
+    chart_data[values] = pd.to_numeric(
+        chart_data[values],
+        errors="coerce",
+    )
+
+    chart_data = chart_data.dropna(subset=[values])
+
+    chart_data = chart_data[chart_data[values] > 0]
+
+    if chart_data.empty:
+        st.info("Aucune valeur positive disponible pour ce graphique.")
+        return
+
+    total = chart_data[values].sum()
+
+    fig = px.pie(
+        chart_data,
+        names=names,
+        values=values,
+        hole=0.58,
+        title=title,
+    )
+
+    fig.update_traces(
+        textposition="inside",
+        textinfo="label+percent",
+        insidetextorientation="auto",
+        marker=dict(
+            line=dict(
+                color="white",
+                width=2,
+            )
+        ),
+        hovertemplate=(
+            "<b>%{label}</b><br>"
+            "Nombre : %{value}<br>"
+            "Pourcentage : %{percent}"
+            "<extra></extra>"
+        ),
+    )
+
+    fig.update_layout(
+        height=height,
+        margin=dict(
+            t=55,
+            b=15,
+            l=15,
+            r=15,
+        ),
+        legend_title_text="",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        title=dict(
+            x=0.02,
+            xanchor="left",
+            font=dict(size=16),
+        ),
+        annotations=[
+            dict(
+                text=f"<b>{total:g}</b><br><sup>Total</sup>",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font=dict(size=18),
+            )
+        ],
+    )
+
+    st.plotly_chart(
+        fig,
+        use_container_width=True,
+        config={
+            "displayModeBar": False,
+            "responsive": True,
+        },
+    )
+
+
+# ---------------------------------------------------------
+# 4. CSV EXPORT
+# ---------------------------------------------------------
+
 def _safe_download(
     df: pd.DataFrame,
     filename: str,
     label: str,
 ) -> None:
+
     if df.empty:
         st.caption("Aucune ligne à exporter.")
         return
@@ -132,7 +262,12 @@ def _safe_download(
     )
 
 
+# ---------------------------------------------------------
+# 5. DATA COMPLETENESS
+# ---------------------------------------------------------
+
 def _display_completeness(risks: pd.DataFrame) -> None:
+
     if "data_completeness" not in risks.columns:
         return
 
@@ -142,11 +277,12 @@ def _display_completeness(risks: pd.DataFrame) -> None:
     ).dropna()
 
     if values.empty:
+        st.info("Complétude non renseignée.")
         return
 
     average = float(values.mean())
 
-    # Support both storage formats: 0-1 and 0-100.
+    # Supports storage as 0-1 or 0-100.
     if 0 <= average <= 1:
         average *= 100
 
@@ -156,22 +292,30 @@ def _display_completeness(risks: pd.DataFrame) -> None:
     )
 
 
+# ---------------------------------------------------------
+# 6. MAIN RESEARCH ANALYTICS PAGE
+# ---------------------------------------------------------
+
 def render_research_analytics() -> None:
-    st.title("📊 FOODNEXA Research Analytics V4")
+
+    st.title("📊 FOODNEXA Research Analytics V5")
 
     st.caption(
-        "Analyse exploratoire multi-tables : traçabilité, risques, "
-        "laboratoire et observations scientifiques."
+        "Analyse exploratoire multi-tables : traçabilité, "
+        "risques, laboratoire et observations scientifiques."
     )
 
     st.warning(
-        "Analyse descriptive uniquement. Les données manquantes ou "
-        "non testées ne sont jamais interprétées comme zéro, "
+        "Analyse descriptive uniquement. Les données manquantes "
+        "ou non testées ne sont jamais interprétées comme zéro, "
         "négatives ou conformes."
     )
 
+    # -----------------------------------------------------
+    # Load Supabase tables
+    # -----------------------------------------------------
+
     try:
-        client = get_supabase_client()
 
         datasets = {
             key: _fetch(table)
@@ -179,12 +323,18 @@ def render_research_analytics() -> None:
         }
 
     except Exception as exc:
+
         st.error("Impossible de charger les tables Supabase.")
-        st.code(f"{type(exc).__name__}: {exc}")
-        st.info(
-            "Vérifiez la connexion Supabase et les droits de lecture "
-            "du rôle utilisé par l'application."
+
+        st.code(
+            f"{type(exc).__name__}: {exc}"
         )
+
+        st.info(
+            "Vérifiez la connexion Supabase et les droits "
+            "de lecture du rôle utilisé par l'application."
+        )
+
         return
 
     lots = datasets["Lots / Traçabilité"]
@@ -192,18 +342,26 @@ def render_research_analytics() -> None:
     labs = datasets["Résultats laboratoire"]
     research = datasets["Observations scientifiques"]
 
-    # Build a clean list of lot codes from the traceability table.
+    # -----------------------------------------------------
+    # Build lot selector
+    # -----------------------------------------------------
+
     lot_mapping = {}
 
     if not lots.empty and "batch_code" in lots.columns:
+
         for _, row in lots.iterrows():
+
             code = str(row.get("batch_code") or "").strip()
             lot_id = str(row.get("id") or "").strip()
 
             if _valid_text(code):
                 lot_mapping[code] = lot_id
 
-    lot_codes = sorted(lot_mapping.keys(), key=str.casefold)
+    lot_codes = sorted(
+        lot_mapping.keys(),
+        key=str.casefold,
+    )
 
     selected_batch = st.selectbox(
         "Filtrer par numéro de lot",
@@ -217,24 +375,43 @@ def render_research_analytics() -> None:
         else None
     )
 
-    # Apply the correct relationship for every table.
+    # -----------------------------------------------------
+    # Apply filters
+    # -----------------------------------------------------
+
     lots_f = _filter_by_lot(
-        lots, selected_batch, "lots", selected_lot_id
+        lots,
+        selected_batch,
+        "lots",
+        selected_lot_id,
     )
 
     risks_f = _filter_by_lot(
-        risks, selected_batch, "risks", selected_lot_id
+        risks,
+        selected_batch,
+        "risks",
+        selected_lot_id,
     )
 
     labs_f = _filter_by_lot(
-        labs, selected_batch, "labs", selected_lot_id
+        labs,
+        selected_batch,
+        "labs",
+        selected_lot_id,
     )
 
     research_f = _filter_by_lot(
-        research, selected_batch, "research", selected_lot_id
+        research,
+        selected_batch,
+        "research",
+        selected_lot_id,
     )
 
-    # Main indicators.
+    # -----------------------------------------------------
+    # Main indicators
+    # -----------------------------------------------------
+
+    st.divider()
     st.subheader("Vue d'ensemble")
 
     c1, c2, c3, c4 = st.columns(4)
@@ -244,9 +421,11 @@ def render_research_analytics() -> None:
     c3.metric("Résultats laboratoire", len(labs_f))
     c4.metric("Observations scientifiques", len(research_f))
 
-    st.divider()
+    # -----------------------------------------------------
+    # Activity donut
+    # -----------------------------------------------------
 
-    # Activity summary.
+    st.divider()
     st.subheader("Activité par domaine")
 
     summary = pd.DataFrame({
@@ -259,9 +438,11 @@ def render_research_analytics() -> None:
         ],
     })
 
-    st.bar_chart(
-        summary.set_index("Domaine"),
-        height=260,
+    show_donut_chart(
+        summary,
+        "Domaine",
+        "Enregistrements",
+        "Répartition des enregistrements",
     )
 
     st.dataframe(
@@ -270,27 +451,47 @@ def render_research_analytics() -> None:
         use_container_width=True,
     )
 
-    # Risk analytics.
+    # -----------------------------------------------------
+    # Risk analytics
+    # -----------------------------------------------------
+
     st.divider()
     st.subheader("Évaluations du risque")
 
     if risks_f.empty:
-        st.info("Aucune évaluation de risque pour ce filtre.")
+
+        st.info(
+            "Aucune évaluation de risque pour ce filtre."
+        )
+
     else:
+
         if "analysis_status" in risks_f.columns:
-            status = (
+
+            status_values = (
                 risks_f["analysis_status"]
                 .fillna("Non renseigné")
                 .astype(str)
+                .str.strip()
+                .replace("", "Non renseigné")
+            )
+
+            status = (
+                status_values
                 .value_counts()
                 .rename_axis("Statut")
                 .reset_index(name="Nombre")
             )
 
-            st.markdown("**Statut des analyses**")
-            st.bar_chart(status.set_index("Statut"), height=220)
+            show_donut_chart(
+                status,
+                "Statut",
+                "Nombre",
+                "Répartition des statuts d'analyse",
+            )
 
         if "risk_level" in risks_f.columns:
+
             valid_levels = (
                 risks_f["risk_level"]
                 .dropna()
@@ -298,25 +499,31 @@ def render_research_analytics() -> None:
                 .str.strip()
             )
 
-            valid_levels = valid_levels[valid_levels.ne("")]
+            valid_levels = valid_levels[
+                valid_levels.ne("")
+            ]
 
             if not valid_levels.empty:
+
                 distribution = (
-                    valid_levels.value_counts()
+                    valid_levels
+                    .value_counts()
                     .rename_axis("Niveau")
                     .reset_index(name="Nombre")
                 )
 
-                st.markdown(
-                    "**Distribution des niveaux attribués uniquement**"
+                show_donut_chart(
+                    distribution,
+                    "Niveau",
+                    "Nombre",
+                    "Distribution des niveaux de risque attribués",
                 )
-                st.bar_chart(
-                    distribution.set_index("Niveau"),
-                    height=220,
-                )
+
             else:
+
                 st.info(
-                    "Aucun niveau de risque attribué aux analyses filtrées."
+                    "Aucun niveau de risque attribué "
+                    "aux analyses filtrées."
                 )
 
         _display_completeness(risks_f)
@@ -333,6 +540,8 @@ def render_research_analytics() -> None:
             if col in risks_f.columns
         ]
 
+        st.markdown("**Historique des évaluations**")
+
         st.dataframe(
             risks_f[display_cols] if display_cols else risks_f,
             use_container_width=True,
@@ -345,7 +554,10 @@ def render_research_analytics() -> None:
             "Exporter les évaluations de risque",
         )
 
-    # Laboratory results.
+    # -----------------------------------------------------
+    # Laboratory results
+    # -----------------------------------------------------
+
     st.divider()
     st.subheader("Résultats laboratoire")
 
@@ -355,8 +567,13 @@ def render_research_analytics() -> None:
     )
 
     if labs_f.empty:
-        st.info("Aucun résultat laboratoire pour ce filtre.")
+
+        st.info(
+            "Aucun résultat laboratoire pour ce filtre."
+        )
+
     else:
+
         st.dataframe(
             labs_f,
             use_container_width=True,
@@ -369,13 +586,21 @@ def render_research_analytics() -> None:
             "Exporter les résultats laboratoire",
         )
 
-    # Scientific observations.
+    # -----------------------------------------------------
+    # Scientific observations
+    # -----------------------------------------------------
+
     st.divider()
     st.subheader("Observations scientifiques")
 
     if research_f.empty:
-        st.info("Aucune observation scientifique pour ce filtre.")
+
+        st.info(
+            "Aucune observation scientifique pour ce filtre."
+        )
+
     else:
+
         st.dataframe(
             research_f,
             use_container_width=True,
@@ -388,13 +613,21 @@ def render_research_analytics() -> None:
             "Exporter les observations",
         )
 
-    # Traceability register.
+    # -----------------------------------------------------
+    # Traceability register
+    # -----------------------------------------------------
+
     st.divider()
     st.subheader("Registre de traçabilité")
 
     if lots_f.empty:
-        st.info("Aucun lot pour ce filtre.")
+
+        st.info(
+            "Aucun lot pour ce filtre."
+        )
+
     else:
+
         display_cols = [
             col for col in (
                 "batch_code",
@@ -414,6 +647,10 @@ def render_research_analytics() -> None:
             use_container_width=True,
             hide_index=True,
         )
+
+    # -----------------------------------------------------
+    # Footer
+    # -----------------------------------------------------
 
     st.divider()
 
